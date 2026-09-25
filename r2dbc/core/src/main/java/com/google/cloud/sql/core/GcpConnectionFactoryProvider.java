@@ -54,6 +54,32 @@ public abstract class GcpConnectionFactoryProvider implements ConnectionFactoryP
 
   public static final Option<String> REFRESH_STRATEGY = Option.valueOf("REFRESH_STRATEGY");
 
+  // The same settings again, using the connection property names from the JDBC connector. Both
+  // spellings are accepted so a connection can be described the same way with either connector.
+  public static final Option<String> UNIX_SOCKET_PATH_PROPERTY =
+      Option.valueOf(ConnectionConfig.UNIX_SOCKET_PROPERTY);
+  public static final Option<String> IP_TYPES_PROPERTY =
+      Option.valueOf(ConnectionConfig.IP_TYPES_PROPERTY);
+  public static final Option<Boolean> ENABLE_IAM_AUTH_PROPERTY =
+      Option.valueOf(ConnectionConfig.ENABLE_IAM_AUTH_PROPERTY);
+  public static final Option<String> CLOUD_SQL_DELEGATES_PROPERTY =
+      Option.valueOf(ConnectionConfig.CLOUD_SQL_DELEGATES_PROPERTY);
+  public static final Option<String> CLOUD_SQL_TARGET_PRINCIPAL_PROPERTY =
+      Option.valueOf(ConnectionConfig.CLOUD_SQL_TARGET_PRINCIPAL_PROPERTY);
+
+  /**
+   * Reads the value of an option, accepting either the JDBC connection property name or the R2DBC
+   * option name. URL query parameters keep the case they are written with, so a URL has to use one
+   * of these two names exactly.
+   */
+  private static Object getOption(
+      ConnectionFactoryOptions connectionFactoryOptions,
+      Option<?> propertyName,
+      Option<?> r2dbcName) {
+    Object value = connectionFactoryOptions.getValue(propertyName);
+    return value != null ? value : connectionFactoryOptions.getValue(r2dbcName);
+  }
+
   /**
    * Creates a ConnectionFactory that creates an SSL connection over a TCP socket, using
    * driver-specific options.
@@ -84,13 +110,14 @@ public abstract class GcpConnectionFactoryProvider implements ConnectionFactoryP
     }
 
     String ipTypes = ConnectionConfig.DEFAULT_IP_TYPES;
-    Object ipTypesObj = connectionFactoryOptions.getValue(IP_TYPES);
+    Object ipTypesObj = getOption(connectionFactoryOptions, IP_TYPES_PROPERTY, IP_TYPES);
     if (ipTypesObj != null) {
       ipTypes = (String) ipTypesObj;
     }
 
     boolean enableIamAuth;
-    Object iamAuthObj = connectionFactoryOptions.getValue(ENABLE_IAM_AUTH);
+    Object iamAuthObj =
+        getOption(connectionFactoryOptions, ENABLE_IAM_AUTH_PROPERTY, ENABLE_IAM_AUTH);
     if (iamAuthObj instanceof Boolean) {
       enableIamAuth = (Boolean) iamAuthObj;
     } else if (iamAuthObj instanceof String) {
@@ -100,14 +127,18 @@ public abstract class GcpConnectionFactoryProvider implements ConnectionFactoryP
     }
 
     final List<String> delegates;
-    Object delegatesObj = connectionFactoryOptions.getValue(DELEGATES);
+    Object delegatesObj =
+        getOption(connectionFactoryOptions, CLOUD_SQL_DELEGATES_PROPERTY, DELEGATES);
 
     if (delegatesObj instanceof String && !((String) delegatesObj).isEmpty()) {
       delegates = Arrays.asList(((String) delegatesObj).split(","));
     } else {
       delegates = Collections.emptyList();
     }
-    final String targetPrincipal = (String) connectionFactoryOptions.getValue(TARGET_PRINCIPAL);
+    final String targetPrincipal =
+        (String)
+            getOption(
+                connectionFactoryOptions, CLOUD_SQL_TARGET_PRINCIPAL_PROPERTY, TARGET_PRINCIPAL);
     final String namedConnector = (String) connectionFactoryOptions.getValue(NAMED_CONNECTOR);
 
     final String adminRootUrl = (String) connectionFactoryOptions.getValue(ADMIN_ROOT_URL);
@@ -154,7 +185,8 @@ public abstract class GcpConnectionFactoryProvider implements ConnectionFactoryP
                     .build())
             .build();
 
-    String socket = (String) connectionFactoryOptions.getValue(UNIX_SOCKET);
+    String socket =
+        (String) getOption(connectionFactoryOptions, UNIX_SOCKET_PATH_PROPERTY, UNIX_SOCKET);
     if (socket != null) {
       return unixSocketConnectionFactory(optionBuilder, socket);
     }
