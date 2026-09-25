@@ -58,6 +58,63 @@ public class GcpConnectionFactoryProviderTest {
   }
 
   @Test
+  public void testCreateWithJdbcUnixSocketPropertyName() {
+
+    ConnectionFactoryOptions.Builder options = ConnectionFactoryOptions.builder();
+    options.option(ConnectionFactoryOptions.PROTOCOL, "cloudsql");
+    options.option(ConnectionFactoryOptions.HOST, "project:region:instance");
+    options.option(GcpConnectionFactoryProvider.UNIX_SOCKET_PATH_PROPERTY, "/socket/path");
+
+    ConnectionFactory factory = configureConnection(options.build());
+    assertThat(factory).isSameInstanceAs(unixFactory);
+  }
+
+  @Test
+  public void testCreateWithJdbcPropertyNames() {
+
+    ConnectionFactoryOptions.Builder options = ConnectionFactoryOptions.builder();
+    options.option(ConnectionFactoryOptions.PROTOCOL, "cloudsql");
+    options.option(ConnectionFactoryOptions.HOST, "project:region:instance");
+    options.option(GcpConnectionFactoryProvider.IP_TYPES_PROPERTY, "private");
+    options.option(GcpConnectionFactoryProvider.ENABLE_IAM_AUTH_PROPERTY, true);
+    options.option(
+        GcpConnectionFactoryProvider.CLOUD_SQL_DELEGATES_PROPERTY, "delegate@example.com");
+    options.option(
+        GcpConnectionFactoryProvider.CLOUD_SQL_TARGET_PRINCIPAL_PROPERTY, "target@example.com");
+
+    StubConnectionFactory factory = configureConnection(options.build());
+    ConnectionConfig config = factory.config;
+
+    assertThat(config.getIpTypes()).isEqualTo(Collections.singletonList(IpType.PRIVATE));
+    assertThat(config.getAuthType()).isEqualTo(AuthType.IAM);
+    assertThat(config.getConnectorConfig().getDelegates())
+        .isEqualTo(Collections.singletonList("delegate@example.com"));
+    assertThat(config.getConnectorConfig().getTargetPrincipal()).isEqualTo("target@example.com");
+  }
+
+  /** The same settings, taken from a connection URL instead of a builder. */
+  @Test
+  public void testCreateWithJdbcPropertyNamesInUrl() {
+
+    ConnectionFactoryOptions options =
+        ConnectionFactoryOptions.parse(
+            "r2dbc:gcp:cloudsql://user:password@project:region:instance/db"
+                + "?ipTypes=private&enableIamAuth=true"
+                + "&cloudSqlDelegates=delegate@example.com"
+                + "&cloudSqlTargetPrincipal=target@example.com");
+
+    StubConnectionFactory factory = configureConnection(options);
+    ConnectionConfig config = factory.config;
+
+    assertThat(config.getCloudSqlInstance()).isEqualTo("project:region:instance");
+    assertThat(config.getIpTypes()).isEqualTo(Collections.singletonList(IpType.PRIVATE));
+    assertThat(config.getAuthType()).isEqualTo(AuthType.IAM);
+    assertThat(config.getConnectorConfig().getDelegates())
+        .isEqualTo(Collections.singletonList("delegate@example.com"));
+    assertThat(config.getConnectorConfig().getTargetPrincipal()).isEqualTo("target@example.com");
+  }
+
+  @Test
   public void testCreateWithAllOptions() {
 
     ConnectionFactoryOptions.Builder options = ConnectionFactoryOptions.builder();
