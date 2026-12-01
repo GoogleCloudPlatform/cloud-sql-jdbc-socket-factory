@@ -82,7 +82,7 @@ public class DefaultConnectionInfoRepositoryFactory implements ConnectionInfoRep
       adminApiBuilder.setGoogleClientRequestInitializer(clientRequestInitializer);
     }
     if (config.getUniverseDomain() != null) {
-      adminApiBuilder.setUniverseDomain(config.getUniverseDomain());
+      adminApiBuilder.setUniverseDomain(config.getUniverseDomain().trim());
     }
     return adminApiBuilder.build();
   }

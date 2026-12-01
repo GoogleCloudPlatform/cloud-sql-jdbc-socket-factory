@@ -521,4 +521,25 @@ public class ConnectorConfigTest {
                 .build())
         .isEqualTo(conscrypt);
   }
+
+  @Test
+  public void testBuild_sqlDataEndpointDerivedFromUniverseDomain() {
+    ConnectorConfig defaultConfig = new ConnectorConfig.Builder().build();
+    assertThat(defaultConfig.getSqlDataEndpoint()).isEqualTo("sqladmin.googleapis.com");
+
+    ConnectorConfig sovereignConfig =
+        new ConnectorConfig.Builder().withUniverseDomain("test-universe.test").build();
+    assertThat(sovereignConfig.getSqlDataEndpoint()).isEqualTo("sqladmin.test-universe.test");
+
+    ConnectorConfig trimmedConfig =
+        new ConnectorConfig.Builder().withUniverseDomain("  test-universe.test  ").build();
+    assertThat(trimmedConfig.getSqlDataEndpoint()).isEqualTo("sqladmin.test-universe.test");
+
+    ConnectorConfig explicitEndpointConfig =
+        new ConnectorConfig.Builder()
+            .withUniverseDomain("test-universe.test")
+            .withSqlDataEndpoint("custom.endpoint:443")
+            .build();
+    assertThat(explicitEndpointConfig.getSqlDataEndpoint()).isEqualTo("custom.endpoint:443");
+  }
 }

@@ -20,6 +20,9 @@ import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 
+import com.google.api.gax.rpc.UnauthenticatedException;
+import com.google.auth.oauth2.AccessToken;
+import com.google.auth.oauth2.GoogleCredentials;
 import com.google.cloud.sql.ConnectorConfig;
 import com.google.cloud.sql.CredentialFactory;
 import com.google.cloud.sql.v1beta4.DataPacket;
@@ -297,5 +300,149 @@ public class SqlDataClientTest {
     assertThat(socket.getInputStream().available()).isEqualTo(4);
 
     socket.close();
+  }
+
+  @Test
+  public void testConnect_rejectsMismatchedUniverseDomain() {
+    ConnectorConfig sovereignConfig =
+        new ConnectorConfig.Builder()
+            .withUniverseDomain("test-universe.test")
+            .withSqlDataStreamTimeout(Duration.ofSeconds(10))
+            .build();
+    GoogleCredentials gduCredentials = GoogleCredentials.create(new AccessToken("gdu-token", null));
+    SqlDataClient sovereignClient =
+        new SqlDataClient(
+            sovereignConfig,
+            new ConstantCredentialFactory(gduCredentials),
+            "test-agent",
+            grpcCleanup.register(
+                InProcessChannelBuilder.forName(InProcessServerBuilder.generateName())
+                    .directExecutor()
+                    .build()));
+    try {
+      IOException ex =
+          assertThrows(
+              IOException.class,
+              () -> sovereignClient.connect(new CloudSqlInstanceName("proj:reg:inst"), 5000));
+      assertThat(ex.getCause()).isInstanceOf(UnauthenticatedException.class);
+      assertThat(ex.getCause())
+          .hasMessageThat()
+          .contains("does not match the universe domain found in the credentials");
+      assertThat(serviceImpl.requests).isEmpty();
+    } finally {
+      sovereignClient.close();
+    }
+  }
+
+  @Test
+  public void testConnect_rejectsSovereignCredentialsWhenConfigUniverseDomainOmitted() {
+    ConnectorConfig defaultConfig =
+        new ConnectorConfig.Builder().withSqlDataStreamTimeout(Duration.ofSeconds(10)).build();
+    GoogleCredentials sovereignCredentials =
+        new GoogleCredentials(
+            GoogleCredentials.newBuilder()
+                .setAccessToken(new AccessToken("sovereign-token", null))) {
+          @Override
+          public String getUniverseDomain() {
+            return "test-universe.test";
+          }
+        };
+    SqlDataClient defaultClient =
+        new SqlDataClient(
+            defaultConfig,
+            new ConstantCredentialFactory(sovereignCredentials),
+            "test-agent",
+            grpcCleanup.register(
+                InProcessChannelBuilder.forName(InProcessServerBuilder.generateName())
+                    .directExecutor()
+                    .build()));
+    try {
+      IOException ex =
+          assertThrows(
+              IOException.class,
+              () -> defaultClient.connect(new CloudSqlInstanceName("proj:reg:inst"), 5000));
+      assertThat(ex.getCause()).isInstanceOf(UnauthenticatedException.class);
+      assertThat(ex.getCause())
+          .hasMessageThat()
+          .contains("does not match the universe domain found in the credentials");
+      assertThat(serviceImpl.requests).isEmpty();
+    } finally {
+      defaultClient.close();
+    }
+  }
+
+  @Test
+  public void testConnect_rejectsEmptyUniverseDomain() {
+    ConnectorConfig emptyUniverseConfig =
+        new ConnectorConfig.Builder()
+            .withUniverseDomain("")
+            .withSqlDataStreamTimeout(Duration.ofSeconds(10))
+            .build();
+    SqlDataClient emptyUniverseClient =
+        new SqlDataClient(
+            emptyUniverseConfig,
+            credentialFactory,
+            "test-agent",
+            grpcCleanup.register(
+                InProcessChannelBuilder.forName(InProcessServerBuilder.generateName())
+                    .directExecutor()
+                    .build()));
+    try {
+      IllegalArgumentException ex =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> emptyUniverseClient.connect(new CloudSqlInstanceName("proj:reg:inst"), 5000));
+      assertThat(ex).hasMessageThat().contains("universe domain value cannot be empty");
+      assertThat(serviceImpl.requests).isEmpty();
+    } finally {
+      emptyUniverseClient.close();
+    }
+  }
+
+  @Test
+  public void testConnect_succeedsWithMatchingSovereignUniverseDomain() throws Exception {
+    String serverName = InProcessServerBuilder.generateName();
+    FakeSqlDataService sovereignService = new FakeSqlDataService();
+    grpcCleanup.register(
+        InProcessServerBuilder.forName(serverName)
+            .directExecutor()
+            .addService(sovereignService)
+            .build()
+            .start());
+    io.grpc.ManagedChannel sovereignChannel =
+        grpcCleanup.register(InProcessChannelBuilder.forName(serverName).directExecutor().build());
+
+    ConnectorConfig sovereignConfig =
+        new ConnectorConfig.Builder()
+            .withUniverseDomain("test-universe.test")
+            .withSqlDataStreamTimeout(Duration.ofSeconds(10))
+            .build();
+    assertThat(sovereignConfig.getSqlDataEndpoint()).isEqualTo("sqladmin.test-universe.test");
+
+    GoogleCredentials sovereignCredentials =
+        new GoogleCredentials(
+            GoogleCredentials.newBuilder()
+                .setAccessToken(new AccessToken("sovereign-token", null))) {
+          @Override
+          public String getUniverseDomain() {
+            return "test-universe.test";
+          }
+        };
+    SqlDataClient sovereignClient =
+        new SqlDataClient(
+            sovereignConfig,
+            new ConstantCredentialFactory(sovereignCredentials),
+            "test-agent",
+            sovereignChannel);
+    try {
+      Socket socket = sovereignClient.connect(new CloudSqlInstanceName("proj:reg:inst"), 5000);
+      assertThat(socket).isNotNull();
+      StreamSqlDataRequest req = sovereignService.requests.poll(5, TimeUnit.SECONDS);
+      assertThat(req).isNotNull();
+      assertThat(req.hasStartSession()).isTrue();
+      socket.close();
+    } finally {
+      sovereignClient.close();
+    }
   }
 }

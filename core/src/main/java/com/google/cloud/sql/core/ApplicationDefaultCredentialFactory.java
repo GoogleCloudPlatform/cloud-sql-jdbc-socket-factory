@@ -38,6 +38,7 @@ class ApplicationDefaultCredentialFactory implements CredentialFactory {
     GoogleCredentials credentials;
     try {
       credentials = GoogleCredentials.getApplicationDefault();
+      ImpersonatedCredentialValidator.validateDefaultCredentialsIfPresent(credentials);
     } catch (IOException err) {
       throw new RuntimeException(
           "Unable to obtain credentials to communicate with the Cloud SQL API", err);

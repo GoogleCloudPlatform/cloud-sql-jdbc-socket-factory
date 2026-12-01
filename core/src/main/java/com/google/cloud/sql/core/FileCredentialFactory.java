@@ -23,6 +23,7 @@ import com.google.auth.oauth2.GoogleCredentials;
 import com.google.cloud.sql.CredentialFactory;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.nio.file.Paths;
 import java.util.Arrays;
 
 class FileCredentialFactory implements CredentialFactory {
@@ -40,8 +41,9 @@ class FileCredentialFactory implements CredentialFactory {
   @Override
   public GoogleCredentials getCredentials() {
     GoogleCredentials credentials;
-    try {
-      credentials = GoogleCredentials.fromStream(new FileInputStream(path));
+    try (FileInputStream stream = new FileInputStream(path)) {
+      credentials = GoogleCredentials.fromStream(stream);
+      ImpersonatedCredentialValidator.validateFile(Paths.get(path), credentials);
     } catch (IOException e) {
       throw new IllegalStateException("Unable to load GoogleCredentials from file " + path, e);
     }

@@ -224,8 +224,11 @@ public class ConnectorConfig {
     private RefreshStrategy refreshStrategy = RefreshStrategy.BACKGROUND;
     private Function<String, String> instanceNameResolver;
 
+    private static final String DEFAULT_UNIVERSE_DOMAIN = "googleapis.com";
+    private static final String UNIVERSE_DOMAIN_ENV_VAR = "GOOGLE_CLOUD_UNIVERSE_DOMAIN";
+
     private Duration failoverPeriod = DEFAULT_FAILOVER_PERIOD;
-    private String sqlDataEndpoint = "sqladmin.googleapis.com";
+    private String sqlDataEndpoint;
     private Duration sqlDataStreamTimeout = Duration.ofHours(2);
     private Duration resourceExhaustedCooldownPeriod = DEFAULT_RESOURCE_EXHAUSTED_COOLDOWN_PERIOD;
     private SecurityProviderLibrary securityProviderLibrary = DEFAULT_SECURITY_PROVIDER_LIBRARY;
@@ -363,6 +366,19 @@ public class ConnectorConfig {
                 + "set only Admin API Endpoint (it already contains the universe domain)");
       }
 
+      String resolvedSqlDataEndpoint = sqlDataEndpoint;
+      if (resolvedSqlDataEndpoint == null) {
+        String effectiveUniverse = universeDomain;
+        if (effectiveUniverse == null || effectiveUniverse.trim().isEmpty()) {
+          effectiveUniverse = System.getenv(UNIVERSE_DOMAIN_ENV_VAR);
+        }
+        if (effectiveUniverse != null && !effectiveUniverse.trim().isEmpty()) {
+          resolvedSqlDataEndpoint = "sqladmin." + effectiveUniverse.trim();
+        } else {
+          resolvedSqlDataEndpoint = "sqladmin." + DEFAULT_UNIVERSE_DOMAIN;
+        }
+      }
+
       return new ConnectorConfig(
           targetPrincipal,
           delegates,
@@ -376,7 +392,7 @@ public class ConnectorConfig {
           refreshStrategy,
           instanceNameResolver,
           failoverPeriod,
-          sqlDataEndpoint,
+          resolvedSqlDataEndpoint,
           sqlDataStreamTimeout,
           resourceExhaustedCooldownPeriod,
           securityProviderLibrary);
