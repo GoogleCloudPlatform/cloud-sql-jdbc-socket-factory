@@ -20,6 +20,8 @@ import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 
+import com.google.auth.oauth2.AccessToken;
+import com.google.auth.oauth2.GoogleCredentials;
 import com.google.cloud.sql.ConnectorConfig;
 import com.google.cloud.sql.CredentialFactory;
 import com.google.cloud.sql.v1beta4.DataPacket;
@@ -38,6 +40,8 @@ import java.io.OutputStream;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.Date;
 import java.util.concurrent.TimeUnit;
 import org.junit.After;
 import org.junit.Before;
@@ -297,5 +301,110 @@ public class SqlDataClientTest {
     assertThat(socket.getInputStream().available()).isEqualTo(4);
 
     socket.close();
+  }
+
+  @Test
+  public void testConnect_mismatchedUniverseDomain_blocksBeforeRpc() throws Exception {
+    String serverName = InProcessServerBuilder.generateName();
+    FakeSqlDataService isolatedService = new FakeSqlDataService();
+    grpcCleanup.register(
+        InProcessServerBuilder.forName(serverName)
+            .directExecutor()
+            .addService(isolatedService)
+            .build()
+            .start());
+    io.grpc.ManagedChannel channel =
+        grpcCleanup.register(InProcessChannelBuilder.forName(serverName).directExecutor().build());
+
+    ConnectorConfig config =
+        new ConnectorConfig.Builder()
+            .withUniverseDomain("my-universe.example")
+            .withSqlDataStreamTimeout(Duration.ofSeconds(5))
+            .build();
+    assertThat(config.getSqlDataEndpoint()).isEqualTo("sqladmin.my-universe.example");
+
+    SqlDataClient universeClient =
+        new SqlDataClient(config, new StubCredentialFactory(), "test-agent", channel);
+    try {
+      CloudSqlInstanceName instanceName = new CloudSqlInstanceName("proj:reg:inst");
+      Throwable failure = null;
+      try {
+        Socket socket = universeClient.connect(instanceName, 2000);
+        try {
+          socket.getInputStream().read();
+        } finally {
+          socket.close();
+        }
+      } catch (IOException | RuntimeException e) {
+        failure = e;
+      }
+
+      assertThat(failure).isNotNull();
+      assertThat(flattenMessages(failure))
+          .contains("does not match the universe domain found in the credentials");
+      assertThat(isolatedService.requests.poll(200, TimeUnit.MILLISECONDS)).isNull();
+    } finally {
+      universeClient.close();
+    }
+  }
+
+  @Test
+  public void testConnect_matchingCustomUniverseDomain_succeeds() throws Exception {
+    String serverName = InProcessServerBuilder.generateName();
+    FakeSqlDataService isolatedService = new FakeSqlDataService();
+    grpcCleanup.register(
+        InProcessServerBuilder.forName(serverName)
+            .directExecutor()
+            .addService(isolatedService)
+            .build()
+            .start());
+    io.grpc.ManagedChannel channel =
+        grpcCleanup.register(InProcessChannelBuilder.forName(serverName).directExecutor().build());
+
+    GoogleCredentials customUniverseCreds =
+        GoogleCredentials.newBuilder()
+            .setAccessToken(
+                new AccessToken(
+                    "custom-universe-token", Date.from(Instant.now().plus(Duration.ofHours(1)))))
+            .setUniverseDomain("my-universe.example")
+            .build();
+    ConnectorConfig config =
+        new ConnectorConfig.Builder()
+            .withUniverseDomain("my-universe.example")
+            .withGoogleCredentials(customUniverseCreds)
+            .withSqlDataStreamTimeout(Duration.ofSeconds(5))
+            .build();
+    assertThat(config.getSqlDataEndpoint()).isEqualTo("sqladmin.my-universe.example");
+
+    SqlDataClient universeClient =
+        new SqlDataClient(
+            config, new ConstantCredentialFactory(customUniverseCreds), "test-agent", channel);
+    try {
+      Socket socket = universeClient.connect(new CloudSqlInstanceName("proj:reg:inst"), 5000);
+      try {
+        StreamSqlDataRequest receivedRequest = isolatedService.requests.poll(5, TimeUnit.SECONDS);
+        assertThat(receivedRequest).isNotNull();
+        assertThat(receivedRequest.hasStartSession()).isTrue();
+      } finally {
+        socket.close();
+      }
+    } finally {
+      universeClient.close();
+    }
+  }
+
+  private static String flattenMessages(Throwable t) {
+    StringBuilder sb = new StringBuilder();
+    Throwable cur = t;
+    while (cur != null) {
+      if (cur.getMessage() != null) {
+        if (sb.length() > 0) {
+          sb.append(" | ");
+        }
+        sb.append(cur.getMessage());
+      }
+      cur = cur.getCause();
+    }
+    return sb.toString();
   }
 }
