@@ -123,7 +123,9 @@ class DnsInstanceConnectionNameResolver implements InstanceConnectionNameResolve
               .map(
                   target -> {
                     try {
-                      return new CloudSqlInstanceName(target, finalCurrent);
+                      // Always preserve the originally configured domain name so TLS verification
+                      // validates the user-configured domain rather than an untrusted CNAME target.
+                      return new CloudSqlInstanceName(target, name);
                     } catch (IllegalArgumentException e) {
                       logger.info(
                           "Unable to parse instance name in TXT record for "

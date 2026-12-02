@@ -54,9 +54,12 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.net.ssl.KeyManagerFactory;
@@ -378,6 +381,8 @@ class DefaultConnectionInfoRepository implements ConnectionInfoRepository {
         serverName = serverName.substring(0, serverName.length() - 1);
       }
 
+      List<String> authoritativeDnsNames = collectAuthoritativeDnsNames(instanceMetadata);
+
       // Update the Server CA certificate used to create the SSL connection with the instance.
       try {
         List<Certificate> instanceCaCertificates =
@@ -391,6 +396,7 @@ class DefaultConnectionInfoRepository implements ConnectionInfoRepository {
             instanceCaCertificates,
             isCasManagedCertificate(instanceMetadata.getServerCaMode()),
             serverName,
+            authoritativeDnsNames,
             pscEnabled,
             instanceMetadata.getMdxProtocolSupport(),
             instanceMetadata.getDatabaseVersion());
@@ -412,9 +418,53 @@ class DefaultConnectionInfoRepository implements ConnectionInfoRepository {
   }
 
   /**
-   * Instances with serverCaMode == GOOGLE_MANAGED_INTERNAL_CA or serverCaMode is null or empty use
-   * a legacy, non-standard server certificate validation strategy. In all other cases, use standard
-   * TLS hostname validation using the SubjectAlternativeNames records.
+   * Collects all authoritative DNS names returned by the Cloud SQL Admin API ConnectSettings
+   * response: dnsNames, legacy dnsName, and non-Google-managed customSubjectAlternativeNames. Any
+   * custom SAN matching a Google-managed Cloud SQL suffix (*.sql*.goog) is ignored as
+   * defense-in-depth against a rogue BYOCA instance spoofing a victim's write endpoint or instance
+   * DNS name.
+   */
+  private static List<String> collectAuthoritativeDnsNames(ConnectSettings instanceMetadata) {
+    List<String> dnsNames = new ArrayList<>();
+    Set<String> seen = new HashSet<>();
+    if (instanceMetadata.getDnsNames() != null) {
+      for (DnsNameMapping dnm : instanceMetadata.getDnsNames()) {
+        if (dnm != null) {
+          addAuthoritativeDnsName(dnsNames, seen, dnm.getName());
+        }
+      }
+    }
+    addAuthoritativeDnsName(dnsNames, seen, instanceMetadata.getDnsName());
+    if (instanceMetadata.getCustomSubjectAlternativeNames() != null) {
+      for (String customSan : instanceMetadata.getCustomSubjectAlternativeNames()) {
+        if (InstanceCheckingTrustManger.isGoogleManagedCloudSqlDomain(customSan)) {
+          continue;
+        }
+        addAuthoritativeDnsName(dnsNames, seen, customSan);
+      }
+    }
+    return Collections.unmodifiableList(dnsNames);
+  }
+
+  private static void addAuthoritativeDnsName(
+      List<String> dnsNames, Set<String> seen, String name) {
+    if (name == null || name.isEmpty()) {
+      return;
+    }
+    String normalized =
+        (name.endsWith(".") ? name.substring(0, name.length() - 1) : name).toLowerCase(Locale.ROOT);
+    if (normalized.isEmpty()) {
+      return;
+    }
+    if (seen.add(normalized)) {
+      dnsNames.add(name);
+    }
+  }
+
+  /**
+   * Instances with serverCaMode == GOOGLE_MANAGED_INTERNAL_CA, CA_MODE_UNSPECIFIED, or serverCaMode
+   * is null or empty use a legacy, non-standard server certificate validation strategy. In all
+   * other cases, use standard TLS hostname validation using the SubjectAlternativeNames records.
    *
    * @param serverCaMode from the instance metadata.
    * @return true when the instance uses a CAS certificate, and should use standard validation.
@@ -423,6 +473,7 @@ class DefaultConnectionInfoRepository implements ConnectionInfoRepository {
     boolean useLegacyValidation =
         serverCaMode == null
             || serverCaMode.isEmpty()
+            || "CA_MODE_UNSPECIFIED".equals(serverCaMode)
             || "GOOGLE_MANAGED_INTERNAL_CA".equals(serverCaMode);
     return !useLegacyValidation;
   }
@@ -625,6 +676,44 @@ class DefaultConnectionInfoRepository implements ConnectionInfoRepository {
     }
     // Fallback to the generic description
     return new RuntimeException(message, ex);
+  }
+
+  @Override
+  public List<String> getAuthoritativeDnsNames(CloudSqlInstanceName instanceName) {
+    try {
+      ConnectSettings instanceMetadata =
+          new ApiClientRetryingCallable<>(
+                  () ->
+                      apiClient
+                          .connect()
+                          .get(instanceName.getProjectId(), instanceName.getInstanceId())
+                          .execute())
+              .call();
+
+      if (!instanceMetadata.getRegion().equals(instanceName.getRegionId())) {
+        throw new TerminalException(
+            String.format(
+                "[%s] The region specified for the Cloud SQL instance is"
+                    + " incorrect. Please verify the instance connection name.",
+                instanceName.getConnectionName()));
+      }
+      if (!instanceMetadata.getBackendType().equals("SECOND_GEN")) {
+        throw new TerminalException(
+            String.format(
+                "[%s] Connections to Cloud SQL instance not supported - not a Second Generation "
+                    + "instance.",
+                instanceName.getConnectionName()));
+      }
+
+      return collectAuthoritativeDnsNames(instanceMetadata);
+    } catch (Exception ex) {
+      throw addExceptionContext(
+          ex,
+          String.format(
+              "[%s] Failed to fetch authoritative DNS names for Cloud SQL instance.",
+              instanceName.getConnectionName()),
+          instanceName);
+    }
   }
 
   @Override

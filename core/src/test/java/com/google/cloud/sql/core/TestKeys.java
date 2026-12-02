@@ -125,4 +125,9 @@ public class TestKeys {
     }
     return s.toString();
   }
+
+  public static X509Certificate[] createServerCertificate(String cn, String san, boolean cas)
+      throws Exception {
+    return certs.createServerCertificate(cn, san, cas);
+  }
 }

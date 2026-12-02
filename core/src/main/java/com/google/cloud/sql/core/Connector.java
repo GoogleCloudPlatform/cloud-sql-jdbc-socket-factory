@@ -39,6 +39,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLSocket;
 import jnr.unixsocket.UnixSocketAddress;
 import jnr.unixsocket.UnixSocketChannel;
@@ -58,8 +59,22 @@ class Connector {
       new ConcurrentHashMap<>();
   private final int serverProxyPort;
   private final ConnectorConfig config;
+  private static final long SQL_DATA_DOMAIN_CACHE_TTL_MS = TimeUnit.MINUTES.toMillis(5);
+
+  private static final class CachedAuthoritativeDnsNames {
+    final List<String> dnsNames;
+    final Instant expiry;
+
+    CachedAuthoritativeDnsNames(List<String> dnsNames, Instant expiry) {
+      this.dnsNames = dnsNames;
+      this.expiry = expiry;
+    }
+  }
+
   private final SqlDataClient sqlDataClient;
   private final ConcurrentHashMap<String, SqlDataConnState> sqlDataConnState =
+      new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, CachedAuthoritativeDnsNames> sqlDataDnsNamesCache =
       new ConcurrentHashMap<>();
 
   private final InstanceConnectionNameResolver instanceNameResolver;
@@ -172,6 +187,9 @@ class Connector {
 
     if (!resolvedConfig.getIpTypes().isEmpty()
         && resolvedConfig.getIpTypes().get(0) == IpType.SQL_DATA) {
+      if (!Strings.isNullOrEmpty(resolvedConfig.getDomainName())) {
+        verifySqlDataDomainName(instanceName, resolvedConfig.getDomainName());
+      }
       SqlDataConnState state =
           sqlDataConnState.computeIfAbsent(
               instanceName.getConnectionName(),
@@ -478,12 +496,42 @@ class Connector {
     }
   }
 
+  /**
+   * Verifies that a DNS-resolved {@code domainName} appears in the target instance's authoritative
+   * Admin API {@code ConnectSettings} metadata before opening a {@code SQL_DATA} gRPC session.
+   */
+  private void verifySqlDataDomainName(CloudSqlInstanceName instanceName, String domainName)
+      throws IOException {
+    String key = instanceName.getConnectionName();
+    Instant now = Instant.now();
+    CachedAuthoritativeDnsNames cached = sqlDataDnsNamesCache.get(key);
+    if (cached != null
+        && now.isBefore(cached.expiry)
+        && InstanceCheckingTrustManger.isAuthorizedDomainName(domainName, cached.dnsNames, null)) {
+      return;
+    }
+
+    List<String> authoritativeDnsNames = adminApi.getAuthoritativeDnsNames(instanceName);
+    if (!InstanceCheckingTrustManger.isAuthorizedDomainName(
+        domainName, authoritativeDnsNames, null)) {
+      throw new SSLHandshakeException(
+          String.format(
+              "Domain name '%s' is not in authorized DNS names for Cloud SQL instance %s",
+              domainName, instanceName.getConnectionName()));
+    }
+    sqlDataDnsNamesCache.put(
+        key,
+        new CachedAuthoritativeDnsNames(
+            authoritativeDnsNames, Instant.now().plusMillis(SQL_DATA_DOMAIN_CACHE_TTL_MS)));
+  }
+
   public void close() {
     logger.debug("Close all connections and remove them from cache.");
     this.instanceNameResolverTimer.cancel();
     this.instances.forEach((key, c) -> c.close());
     this.instances.clear();
     this.sqlDataConnState.clear();
+    this.sqlDataDnsNamesCache.clear();
     this.sqlDataClient.close();
   }
 }

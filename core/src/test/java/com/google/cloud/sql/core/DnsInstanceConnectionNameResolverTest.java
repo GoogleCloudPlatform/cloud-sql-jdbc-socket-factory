@@ -208,7 +208,9 @@ public class DnsInstanceConnectionNameResolverTest {
         new DnsInstanceConnectionNameResolver(fakeDns, new FakeConnectionInfoRepository());
     CloudSqlInstanceName name = resolver.resolve(dnsName);
     assertThat(name.getConnectionName()).isEqualTo("my-project:my-region:my-instance");
-    assertThat(name.getDomainName()).isEqualTo(cname3);
+    // Preserves originally configured dnsName so TLS verification always validates the
+    // user-configured domain rather than an untrusted CNAME target.
+    assertThat(name.getDomainName()).isEqualTo(dnsName);
   }
 
   @Test
