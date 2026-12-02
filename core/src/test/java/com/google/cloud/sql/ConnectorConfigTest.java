@@ -521,4 +521,36 @@ public class ConnectorConfigTest {
                 .build())
         .isEqualTo(conscrypt);
   }
+
+  @Test
+  public void testSqlDataEndpoint_resolvesFromUniverseDomainAndOverride() {
+    ConnectorConfig defaultConfig = new ConnectorConfig.Builder().build();
+    assertThat(defaultConfig.getSqlDataEndpoint()).isEqualTo("sqladmin.googleapis.com");
+
+    ConnectorConfig customUniverse =
+        new ConnectorConfig.Builder().withUniverseDomain("my-universe.example").build();
+    assertThat(customUniverse.getSqlDataEndpoint()).isEqualTo("sqladmin.my-universe.example");
+
+    ConnectorConfig trimmedUniverse =
+        new ConnectorConfig.Builder().withUniverseDomain("  my-universe.example  ").build();
+    assertThat(trimmedUniverse.getSqlDataEndpoint()).isEqualTo("sqladmin.my-universe.example");
+
+    ConnectorConfig explicitEndpoint =
+        new ConnectorConfig.Builder()
+            .withUniverseDomain("my-universe.example")
+            .withSqlDataEndpoint("custom-sql-data.example:443")
+            .build();
+    assertThat(explicitEndpoint.getSqlDataEndpoint()).isEqualTo("custom-sql-data.example:443");
+
+    assertThat(
+            ConnectorConfig.Builder.resolveSqlDataEndpoint(
+                null, null, name -> "custom-universe.test"))
+        .isEqualTo("sqladmin.custom-universe.test");
+    assertThat(
+            ConnectorConfig.Builder.resolveSqlDataEndpoint(
+                null, "   ", name -> "custom-universe.test"))
+        .isEqualTo("sqladmin.custom-universe.test");
+    assertThat(ConnectorConfig.Builder.resolveSqlDataEndpoint(null, null, name -> "   "))
+        .isEqualTo("sqladmin.googleapis.com");
+  }
 }
