@@ -49,6 +49,7 @@ class SqlDataClient {
   private static final Logger logger = LoggerFactory.getLogger(SqlDataClient.class);
 
   private final String endpoint;
+  private final String universeDomain;
   private final CredentialFactory credentialFactory;
   private final String quotaProject;
   private final String userAgent;
@@ -69,6 +70,7 @@ class SqlDataClient {
       String userAgent,
       ManagedChannel externalChannel) {
     this.endpoint = config.getSqlDataEndpoint();
+    this.universeDomain = config.getUniverseDomain();
     this.credentialFactory = credentialFactory;
     this.quotaProject = config.getAdminQuotaProject();
     this.userAgent = userAgent;
@@ -123,14 +125,16 @@ class SqlDataClient {
           credentials = credentials.createWithQuotaProject(quotaProject);
         }
 
-        SqlDataServiceSettings settings =
+        SqlDataServiceSettings.Builder settingsBuilder =
             SqlDataServiceSettings.newBuilder()
                 .setTransportChannelProvider(
                     FixedTransportChannelProvider.create(
                         GrpcTransportChannel.create(currentChannel)))
-                .setCredentialsProvider(FixedCredentialsProvider.create(credentials))
-                .build();
-        client = SqlDataServiceClient.create(settings);
+                .setCredentialsProvider(FixedCredentialsProvider.create(credentials));
+        if (universeDomain != null && !universeDomain.trim().isEmpty()) {
+          settingsBuilder.setUniverseDomain(universeDomain.trim());
+        }
+        client = SqlDataServiceClient.create(settingsBuilder.build());
       }
       return client;
     }
