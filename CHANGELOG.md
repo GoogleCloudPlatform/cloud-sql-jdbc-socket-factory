@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.31.2](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/compare/v1.31.1...v1.31.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* normalize trailing dots in SAN hostname verification ([#2358](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2358)) ([d1a6e63](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/d1a6e6333233f3f2f7a2cc4641b4e74859a4820b))
+* prioritize PSC auto-DNS names (.sql-psc.goog) and trim trailing dots ([#2310](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2310)) ([b08854e](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/b08854e68b87f1fd88b1ecd4f37876d931899898))
+* Propagate universe domain to SqlDataClient and resolve default SQL Data endpoint ([#2376](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2376)) ([0a0c2bf](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/0a0c2bf760816c244037814bec0625ba1ea4a132))
+* update dependencies to latest ([#2357](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2357)) ([414254c](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/414254c19d5d3cd19ba2d96323ea8fc183f953b0))
+* update dependencies to latest ([#2362](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2362)) ([b761ecb](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/b761ecb2cf457a88c99c6441ef1787192526b0fd))
+* update dependencies to latest ([#2373](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2373)) ([65532b6](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/65532b627ce0357b76790593f4ee5f235750deec))
+* update dependencies to latest ([#2378](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2378)) ([d773f67](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/d773f67c8bf812ea6a095e1c1cc4fd264a063b7d))
+* update dependencies to latest ([#2383](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2383)) ([ffca127](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/ffca127405a30136a98416b40767052e31d47b92))
+
 ## [1.31.1](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/compare/v1.31.0...v1.31.1) (2026-11-23)
 
 
