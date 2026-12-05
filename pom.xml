@@ -26,7 +26,7 @@
   <parent>
     <groupId>com.google.cloud</groupId>
     <artifactId>google-cloud-shared-config</artifactId>
-    <version>1.27.0</version>
+    <version>1.28.0</version>
   </parent>
 
   <name>Cloud SQL JDBC Socket Factory</name>
@@ -142,7 +142,7 @@
       <dependency>
         <groupId>org.checkerframework</groupId>
         <artifactId>checker-qual</artifactId>
-        <version>4.4.0</version>
+        <version>4.5.0</version>
       </dependency>
       <dependency>
         <groupId>org.checkerframework</groupId>
@@ -187,12 +187,12 @@
       <dependency>
         <groupId>com.google.auth</groupId>
         <artifactId>google-auth-library-credentials</artifactId>
-        <version>1.58.0</version>
+        <version>1.59.0</version>
       </dependency>
       <dependency>
         <groupId>com.google.auth</groupId>
         <artifactId>google-auth-library-oauth2-http</artifactId>
-        <version>1.58.0</version>
+        <version>1.59.0</version>
       </dependency>
       <dependency>
         <groupId>com.google.oauth-client</groupId>
@@ -218,7 +218,7 @@
       <dependency>
         <groupId>com.github.jnr</groupId>
         <artifactId>jnr-unixsocket</artifactId>
-        <version>0.39.9</version>
+        <version>0.39.10</version>
       </dependency>
       <dependency>
         <groupId>dnsjava</groupId>
@@ -228,7 +228,7 @@
       <dependency>
         <groupId>org.graalvm.sdk</groupId>
         <artifactId>nativeimage</artifactId>
-        <version>25.5.5.0.3</version>
+        <version>25.6.5.1</version>
       </dependency>
       <dependency>
         <groupId>commons-codec</groupId>
@@ -248,7 +248,7 @@
       <dependency>
         <groupId>com.google.cloud</groupId>
         <artifactId>google-cloud-sql</artifactId>
-        <version>0.9.0</version>
+        <version>0.10.0</version>
       </dependency>
       <dependency>
         <groupId>com.google.api.grpc</groupId>
@@ -263,27 +263,27 @@
       <dependency>
         <groupId>io.grpc</groupId>
         <artifactId>grpc-api</artifactId>
-        <version>1.85.1</version>
+        <version>1.86.0</version>
       </dependency>
       <dependency>
         <groupId>io.grpc</groupId>
         <artifactId>grpc-context</artifactId>
-        <version>1.85.1</version>
+        <version>1.86.0</version>
       </dependency>
       <dependency>
         <groupId>io.grpc</groupId>
         <artifactId>grpc-testing</artifactId>
-        <version>1.85.1</version>
+        <version>1.86.0</version>
       </dependency>
       <dependency>
         <groupId>io.grpc</groupId>
         <artifactId>grpc-inprocess</artifactId>
-        <version>1.85.1</version>
+        <version>1.86.0</version>
       </dependency>
       <dependency>
         <groupId>io.grpc</groupId>
         <artifactId>grpc-stub</artifactId>
-        <version>1.85.1</version>
+        <version>1.86.0</version>
         <scope>test</scope>
       </dependency>
 
