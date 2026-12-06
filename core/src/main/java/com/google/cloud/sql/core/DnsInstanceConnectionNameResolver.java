@@ -18,7 +18,8 @@ package com.google.cloud.sql.core;
 
 import java.util.Collection;
 import java.util.HashSet;
-import java.util.Objects;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import javax.naming.NameNotFoundException;
@@ -79,11 +80,12 @@ class DnsInstanceConnectionNameResolver implements InstanceConnectionNameResolve
 
   private CloudSqlInstanceName resolveDomainName(String name) {
     String current = name;
-    IllegalArgumentException txtException = null;
     Set<String> visited = new HashSet<>();
 
     for (int depth = 0; depth < 10; depth++) {
-      if (!visited.add(current.toLowerCase())) {
+      String cleanCurrent =
+          current.endsWith(".") ? current.substring(0, current.length() - 1) : current;
+      if (!visited.add(cleanCurrent.toLowerCase())) {
         throw new IllegalArgumentException(
             String.format("CNAME loop detected for \"%s\"", current));
       }
@@ -92,8 +94,6 @@ class DnsInstanceConnectionNameResolver implements InstanceConnectionNameResolve
         return new CloudSqlInstanceName(current, name);
       }
 
-      String cleanCurrent =
-          current.endsWith(".") ? current.substring(0, current.length() - 1) : current;
       Matcher pscDnsMatcher =
           CloudSqlInstanceName.INSTANCE_DNS_NAME_PATTERN.matcher(cleanCurrent.toLowerCase());
       if (pscDnsMatcher.matches() && !pscDnsMatcher.group(3).equals("global")) {
@@ -113,62 +113,75 @@ class DnsInstanceConnectionNameResolver implements InstanceConnectionNameResolve
             String.format("[%s] CNAME target is not a valid domain name", current));
       }
 
-      final String finalCurrent = current; // Effectively final copy for lambda
+      // Check CNAME before TXT so a forged TXT record at a CNAME owner name cannot preempt
+      // CNAME -> ResolveConnectSettings resolution.
+      String cname = null;
+      try {
+        cname = this.dnsResolver.resolveCname(current);
+      } catch (NameNotFoundException ignored) {
+        // No CNAME record found; fall back to TXT lookup.
+      }
+
+      if (cname != null && !cname.isEmpty()) {
+        // Preserve any trailing dot returned by DNS CNAME records so subsequent CNAME-hop lookups
+        // remain absolute FQDNs.
+        current = cname;
+        continue;
+      }
+
+      final String finalCurrent = current;
       Collection<String> instanceNames;
       try {
         instanceNames = this.dnsResolver.resolveTxt(finalCurrent);
-        if (!instanceNames.isEmpty()) {
-          // Use the first valid instance name from the list
-          return instanceNames.stream()
-              .map(
-                  target -> {
-                    try {
-                      // Always preserve the originally configured domain name so TLS verification
-                      // validates the user-configured domain rather than an untrusted CNAME target.
-                      return new CloudSqlInstanceName(target, name);
-                    } catch (IllegalArgumentException e) {
-                      logger.info(
-                          "Unable to parse instance name in TXT record for "
-                              + "domain name \"{}\" with target \"{}\"",
-                          finalCurrent,
-                          target,
-                          e);
-                      return null;
-                    }
-                  })
-              .filter(Objects::nonNull)
-              .findFirst()
-              .orElseThrow(
-                  () ->
-                      new IllegalArgumentException(
-                          String.format(
-                              "Unable to parse values of TXT record for \"%s\".", finalCurrent)));
-        }
       } catch (NameNotFoundException ne) {
-        txtException =
-            new IllegalArgumentException(
-                String.format(
-                    "Unable to resolve TXT record containing the instance name for "
-                        + "domain name \"%s\".",
-                    current),
-                ne);
-      }
-
-      // If TXT lookup failed or returned no valid records, check CNAME record
-      String cname;
-      try {
-        cname = this.dnsResolver.resolveCname(current);
-      } catch (NameNotFoundException ne) {
-        // If CNAME lookup also fails, throw the original TXT exception
-        if (txtException != null) {
-          throw txtException;
-        }
         throw new IllegalArgumentException(
-            String.format("Unable to resolve CNAME record for domain name \"%s\".", current), ne);
+            String.format(
+                "Unable to resolve TXT record containing the instance name for "
+                    + "domain name \"%s\".",
+                current),
+            ne);
       }
 
-      cname = cname.endsWith(".") ? cname.substring(0, cname.length() - 1) : cname;
-      current = cname;
+      if (instanceNames == null || instanceNames.isEmpty()) {
+        throw new IllegalArgumentException(
+            String.format(
+                "Unable to resolve TXT record containing the instance name for "
+                    + "domain name \"%s\".",
+                current));
+      }
+
+      // Collect distinct valid Cloud SQL instance connection names from TXT records and fail
+      // closed if more than one distinct instance is advertised. Non-ICN TXT records (such as SPF
+      // or domain verification records) are ignored.
+      Map<String, CloudSqlInstanceName> validNames = new LinkedHashMap<>();
+      for (String target : instanceNames) {
+        try {
+          // Always preserve the originally configured domain name so TLS verification
+          // validates the user-configured domain rather than an untrusted CNAME target.
+          CloudSqlInstanceName parsed = new CloudSqlInstanceName(target, name);
+          validNames.putIfAbsent(parsed.getConnectionName(), parsed);
+        } catch (IllegalArgumentException e) {
+          logger.info(
+              "Unable to parse instance name in TXT record for "
+                  + "domain name \"{}\" with target \"{}\"",
+              finalCurrent,
+              target,
+              e);
+        }
+      }
+
+      if (validNames.size() == 1) {
+        return validNames.values().iterator().next();
+      }
+      if (validNames.size() > 1) {
+        throw new IllegalArgumentException(
+            String.format(
+                "Multiple valid Cloud SQL instance connection names found in TXT records for"
+                    + " \"%s\".",
+                finalCurrent));
+      }
+      throw new IllegalArgumentException(
+          String.format("Unable to parse values of TXT record for \"%s\".", finalCurrent));
     }
 
     throw new IllegalArgumentException(
