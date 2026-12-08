@@ -24,12 +24,15 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.BiConsumer;
 import java.util.regex.Pattern;
 import javax.naming.InvalidNameException;
 import javax.naming.ldap.LdapName;
 import javax.naming.ldap.Rdn;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.X509ExtendedTrustManager;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * InstanceCheckingTrustManger implements custom TLS verification logic to gracefully and securely
@@ -82,13 +85,44 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
   private static final Pattern GOOGLE_MANAGED_CLOUD_SQL_DNS_PATTERN =
       Pattern.compile("^[^.\\s]+(?:\\.[^.\\s]+)*\\.sql(?:-[a-z0-9-]+)?\\.goog$");
 
+  private static final Logger logger = LoggerFactory.getLogger(InstanceCheckingTrustManger.class);
+
   private final X509ExtendedTrustManager tm;
   private final InstanceMetadata instanceMetadata;
+  private final BiConsumer<String, String> onCnFallback;
 
   public InstanceCheckingTrustManger(
       InstanceMetadata instanceMetadata, X509ExtendedTrustManager tm) {
+    this(instanceMetadata, tm, InstanceCheckingTrustManger::logCnFallbackWarning);
+  }
+
+  public InstanceCheckingTrustManger(
+      InstanceMetadata instanceMetadata,
+      X509ExtendedTrustManager tm,
+      BiConsumer<String, String> onCnFallback) {
     this.instanceMetadata = instanceMetadata;
     this.tm = tm;
+    this.onCnFallback =
+        onCnFallback != null ? onCnFallback : InstanceCheckingTrustManger::logCnFallbackWarning;
+  }
+
+  static String formatCnFallbackWarning(String domainName, String instanceConnectionName) {
+    return String.format(
+        "Insecure DNS configuration for \"%s\" on Cloud SQL instance \"%s\": "
+            + "server certificate could not verify the configured hostname and fell back to"
+            + " Subject CN. To secure this connection, configure a custom SAN using"
+            + " CUSTOMER_MANAGED_CAS_CA or connect using an instance connection name or"
+            + " Google-managed DNS name.",
+        domainName, instanceConnectionName);
+  }
+
+  static void logCnFallbackWarning(String domainName, String instanceConnectionName) {
+    logger.warn(formatCnFallbackWarning(domainName, instanceConnectionName));
+  }
+
+  static String normalizeDnsName(String name) {
+    String stripped = stripTrailingDot(name);
+    return stripped == null ? "" : stripped.toLowerCase(Locale.ROOT);
   }
 
   @Override
@@ -159,6 +193,7 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
         }
         try {
           checkCn(chain);
+          onCnFallback.accept(domainName, instanceMetadata.getInstanceName().getConnectionName());
           return;
         } catch (CertificateException e) {
           throw new CertificateException(
@@ -169,11 +204,11 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
               e);
         }
       }
-      checkSan(domainName, chain, !tempSqlServerException);
+      checkSan(domainName, chain, !tempSqlServerException, true);
     } else if (!Strings.isNullOrEmpty(instanceMetadata.getDnsName())) {
       // If the connector is configured with an instance name, validate the DNS name from
       // the instance metadata.
-      checkSan(instanceMetadata.getDnsName(), chain, true);
+      checkSan(instanceMetadata.getDnsName(), chain, true, false);
     } else {
       // If the instance metadata does not contain a domain name, and the connector was not
       // configured with a domain name, use legacy CN validation.
@@ -238,7 +273,8 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
         .matches();
   }
 
-  private void checkSan(String dns, X509Certificate[] chain, boolean allowCnFallback)
+  private void checkSan(
+      String dns, X509Certificate[] chain, boolean allowCnFallback, boolean warnOnCnFallback)
       throws CertificateException {
     String normalizedDns = stripTrailingDot(dns);
     if (Strings.isNullOrEmpty(normalizedDns)) {
@@ -262,6 +298,9 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
     }
     try {
       checkCn(chain);
+      if (warnOnCnFallback) {
+        onCnFallback.accept(dns, instanceMetadata.getInstanceName().getConnectionName());
+      }
     } catch (CertificateException e) {
       throw new CertificateException(
           "Server certificate does not contain expected name '"

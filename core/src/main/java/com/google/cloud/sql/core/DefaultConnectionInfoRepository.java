@@ -60,6 +60,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.net.ssl.KeyManagerFactory;
@@ -76,6 +78,8 @@ class DefaultConnectionInfoRepository implements ConnectionInfoRepository {
       LoggerFactory.getLogger(DefaultConnectionInfoRepository.class);
   private final SQLAdmin apiClient;
   private final SecurityProviderLibrary securityProviderLibrary;
+  private final Set<String> warnedCnFallbackKeys = ConcurrentHashMap.newKeySet();
+  private final BiConsumer<String, String> cnFallbackWarnLogger;
   private static final List<Integer> TERMINAL_STATUS_CODES = Arrays.asList(400, 401, 403, 404);
 
   DefaultConnectionInfoRepository(SQLAdmin apiClient) {
@@ -84,11 +88,30 @@ class DefaultConnectionInfoRepository implements ConnectionInfoRepository {
 
   DefaultConnectionInfoRepository(
       SQLAdmin apiClient, SecurityProviderLibrary securityProviderLibrary) {
+    this(apiClient, securityProviderLibrary, InstanceCheckingTrustManger::logCnFallbackWarning);
+  }
+
+  DefaultConnectionInfoRepository(
+      SQLAdmin apiClient,
+      SecurityProviderLibrary securityProviderLibrary,
+      BiConsumer<String, String> cnFallbackWarnLogger) {
     this.apiClient = apiClient;
     this.securityProviderLibrary =
         securityProviderLibrary == null
             ? ConnectorConfig.DEFAULT_SECURITY_PROVIDER_LIBRARY
             : securityProviderLibrary;
+    this.cnFallbackWarnLogger =
+        cnFallbackWarnLogger != null
+            ? cnFallbackWarnLogger
+            : InstanceCheckingTrustManger::logCnFallbackWarning;
+  }
+
+  void warnCnFallbackOnce(String domainName, String instanceConnectionName) {
+    String key =
+        InstanceCheckingTrustManger.normalizeDnsName(domainName) + "\0" + instanceConnectionName;
+    if (warnedCnFallbackKeys.add(key)) {
+      cnFallbackWarnLogger.accept(domainName, instanceConnectionName);
+    }
   }
 
   private void checkDatabaseCompatibility(
@@ -604,7 +627,8 @@ class DefaultConnectionInfoRepository implements ConnectionInfoRepository {
       TrustManagerFactory tmf =
           InstanceCheckingTrustManagerFactory.newInstance(
               instanceMetadata,
-              ConscryptWorkaroundDelegatingTrustManger.isWorkaroundNeeded(sslContextProvider));
+              ConscryptWorkaroundDelegatingTrustManger.isWorkaroundNeeded(sslContextProvider),
+              this::warnCnFallbackOnce);
 
       sslContext.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
       boolean sslContextSupportsPqc =
