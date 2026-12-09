@@ -231,4 +231,99 @@ public class ConnectionConfigTest {
         IllegalArgumentException.class,
         () -> ConnectionConfig.fromConnectionProperties(invalidProps));
   }
+
+  private static Properties sqlDataEndpointProps(String endpoint, String universeDomain) {
+    Properties props = new Properties();
+    props.setProperty(ConnectionConfig.CLOUD_SQL_INSTANCE_PROPERTY, "proj:region:inst");
+    props.setProperty(ConnectionConfig.CLOUD_SQL_SQL_DATA_ENDPOINT_PROPERTY, endpoint);
+    if (universeDomain != null) {
+      props.setProperty(ConnectionConfig.CLOUD_SQL_UNIVERSE_DOMAIN, universeDomain);
+    }
+    return props;
+  }
+
+  @Test
+  public void testConfigFromProps_SqlDataEndpointAccepted() {
+    List<String> accepted =
+        Arrays.asList(
+            "sqladmin.googleapis.com",
+            "sqladmin.googleapis.com:443",
+            " SQLADMIN.GoogleApis.com ",
+            "staging-sqladmin.sandbox.googleapis.com:443",
+            "sqladmin.us-central1.rep.googleapis.com");
+    for (String endpoint : accepted) {
+      ConnectionConfig c =
+          ConnectionConfig.fromConnectionProperties(sqlDataEndpointProps(endpoint, null));
+      assertThat(c.getConnectorConfig().getSqlDataEndpoint()).isEqualTo(endpoint.trim());
+    }
+
+    ConnectionConfig universe =
+        ConnectionConfig.fromConnectionProperties(
+            sqlDataEndpointProps("sqladmin.my-universe.example:443", "my-universe.example"));
+    assertThat(universe.getConnectorConfig().getSqlDataEndpoint())
+        .isEqualTo("sqladmin.my-universe.example:443");
+  }
+
+  @Test
+  public void testConfigFromProps_SqlDataEndpointRejected() {
+    List<String> rejected =
+        Arrays.asList(
+            "attacker.example.com",
+            "attacker.example.com:443",
+            "googleapis.com",
+            "evilgoogleapis.com",
+            "sqladmin.googleapis.com.attacker.example",
+            "attacker.example#.googleapis.com",
+            "attacker.example/.googleapis.com",
+            "user@sqladmin.googleapis.com",
+            "localhost:8080",
+            "127.0.0.1:8080",
+            "sqladmin.googleapis.com:notaport",
+            "sqladmin.googleapis.com:0",
+            "sqladmin.googleapis.com:65536",
+            "sqladmin.googleapis.com:",
+            "https://sqladmin.googleapis.com");
+    for (String endpoint : rejected) {
+      IllegalArgumentException ex =
+          assertThrows(
+              "expected endpoint to be rejected: " + endpoint,
+              IllegalArgumentException.class,
+              () ->
+                  ConnectionConfig.fromConnectionProperties(sqlDataEndpointProps(endpoint, null)));
+      assertThat(ex)
+          .hasMessageThat()
+          .contains(ConnectionConfig.CLOUD_SQL_SQL_DATA_ENDPOINT_PROPERTY);
+    }
+
+    // A universe domain only allows hosts in that universe or googleapis.com.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            ConnectionConfig.fromConnectionProperties(
+                sqlDataEndpointProps("sqladmin.other-universe.example", "my-universe.example")));
+  }
+
+  @Test
+  public void testValidateSqlDataEndpoint_UsesUniverseDomainEnvVar() {
+    ConnectionConfig.validateSqlDataEndpoint(
+        "sqladmin.env-universe.example", null, name -> "env-universe.example");
+    // The connection property takes precedence over the environment variable.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            ConnectionConfig.validateSqlDataEndpoint(
+                "sqladmin.env-universe.example",
+                "my-universe.example",
+                name -> "env-universe.example"));
+    // Unset or blank endpoints are not validated.
+    ConnectionConfig.validateSqlDataEndpoint(null, null, name -> null);
+    ConnectionConfig.validateSqlDataEndpoint("  ", null, name -> null);
+  }
+
+  @Test
+  public void testSqlDataEndpoint_ProgrammaticConfigNotRestricted() {
+    ConnectorConfig cc =
+        new ConnectorConfig.Builder().withSqlDataEndpoint("localhost:8080").build();
+    assertThat(cc.getSqlDataEndpoint()).isEqualTo("localhost:8080");
+  }
 }

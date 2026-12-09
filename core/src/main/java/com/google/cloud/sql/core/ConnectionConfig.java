@@ -27,8 +27,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.function.Function;
+import java.util.regex.Pattern;
 
 /**
  * ConnectionConfig is an immutable configuration value object that holds the entire configuration
@@ -63,6 +66,11 @@ public class ConnectionConfig {
       "cloudSqlSqlDataStreamTimeout";
   public static final String CLOUD_SQL_RESOURCE_EXHAUSTED_COOLDOWN_PERIOD_PROPERTY =
       "cloudSqlResourceExhaustedCooldownPeriod";
+
+  private static final String DEFAULT_UNIVERSE_DOMAIN = "googleapis.com";
+  private static final String UNIVERSE_DOMAIN_ENV_VAR = "GOOGLE_CLOUD_UNIVERSE_DOMAIN";
+  private static final Pattern HOSTNAME_PATTERN =
+      Pattern.compile("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$");
 
   private final ConnectorConfig connectorConfig;
   private final String cloudSqlInstance;
@@ -147,6 +155,7 @@ public class ConnectionConfig {
 
     final String sqlDataEndpoint =
         props.getProperty(ConnectionConfig.CLOUD_SQL_SQL_DATA_ENDPOINT_PROPERTY);
+    validateSqlDataEndpoint(sqlDataEndpoint, universeDomain, System::getenv);
     final String sqlDataStreamTimeoutStr =
         props.getProperty(ConnectionConfig.CLOUD_SQL_SQL_DATA_STREAM_TIMEOUT_PROPERTY);
     Duration sqlDataStreamTimeout = null;
@@ -211,6 +220,68 @@ public class ConnectionConfig {
         domainName,
         connectorConfigBuilder.build(),
         mdxClientProtocolType);
+  }
+
+  /**
+   * Validates the SQL Data API endpoint supplied through connection properties. The endpoint
+   * receives the application's Google credentials, so it must be a host within the Google APIs
+   * domain ({@code googleapis.com}) or within the configured universe domain. Endpoints configured
+   * programmatically through {@link ConnectorConfig.Builder#withSqlDataEndpoint(String)} are not
+   * restricted.
+   *
+   * @throws IllegalArgumentException if the endpoint is not an allowed host[:port] value.
+   */
+  static void validateSqlDataEndpoint(
+      String sqlDataEndpoint, String universeDomain, Function<String, String> envGetter) {
+    if (sqlDataEndpoint == null || sqlDataEndpoint.trim().isEmpty()) {
+      return;
+    }
+    String endpoint = sqlDataEndpoint.trim();
+    String host = endpoint;
+    int colonIndex = endpoint.indexOf(':');
+    if (colonIndex >= 0) {
+      host = endpoint.substring(0, colonIndex);
+      String portStr = endpoint.substring(colonIndex + 1);
+      int port;
+      try {
+        port = Integer.parseInt(portStr);
+      } catch (NumberFormatException e) {
+        throw invalidSqlDataEndpoint(endpoint, "the port is not a valid number");
+      }
+      if (port < 1 || port > 65535) {
+        throw invalidSqlDataEndpoint(endpoint, "the port is out of range");
+      }
+    }
+    host = host.toLowerCase(Locale.ROOT);
+    if (!HOSTNAME_PATTERN.matcher(host).matches()) {
+      throw invalidSqlDataEndpoint(endpoint, "the value must be in the form host[:port]");
+    }
+
+    String effectiveUniverse = universeDomain;
+    if (effectiveUniverse == null || effectiveUniverse.trim().isEmpty()) {
+      effectiveUniverse = envGetter.apply(UNIVERSE_DOMAIN_ENV_VAR);
+    }
+    if (effectiveUniverse == null || effectiveUniverse.trim().isEmpty()) {
+      effectiveUniverse = DEFAULT_UNIVERSE_DOMAIN;
+    }
+    effectiveUniverse = effectiveUniverse.trim().toLowerCase(Locale.ROOT);
+
+    if (host.endsWith("." + DEFAULT_UNIVERSE_DOMAIN) || host.endsWith("." + effectiveUniverse)) {
+      return;
+    }
+    throw invalidSqlDataEndpoint(
+        endpoint,
+        String.format(
+            "the host must be a subdomain of %s or of the configured universe domain (%s)",
+            DEFAULT_UNIVERSE_DOMAIN, effectiveUniverse));
+  }
+
+  private static IllegalArgumentException invalidSqlDataEndpoint(String endpoint, String reason) {
+    return new IllegalArgumentException(
+        String.format(
+            "Invalid value for %s: %s, %s. To use a different endpoint, configure it with"
+                + " ConnectorConfig.Builder.withSqlDataEndpoint() and a named connector.",
+            CLOUD_SQL_SQL_DATA_ENDPOINT_PROPERTY, endpoint, reason));
   }
 
   /**
