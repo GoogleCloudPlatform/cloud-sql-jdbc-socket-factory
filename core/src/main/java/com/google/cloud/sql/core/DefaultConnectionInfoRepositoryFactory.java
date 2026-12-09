@@ -63,10 +63,17 @@ public class DefaultConnectionInfoRepositoryFactory implements ConnectionInfoRep
     } catch (GeneralSecurityException | IOException err) {
       throw new RuntimeException("Unable to initialize HTTP transport", err);
     }
+    return buildApiClient(httpTransport, requestInitializer, config);
+  }
 
+  /** Builds the SQLAdmin client using the provided HTTP transport. */
+  SQLAdmin buildApiClient(
+      HttpTransport httpTransport,
+      HttpRequestInitializer requestInitializer,
+      ConnectorConfig config) {
     JsonFactory jsonFactory = GsonFactory.getDefaultInstance();
     SQLAdmin.Builder adminApiBuilder =
-        new SQLAdmin.Builder(httpTransport, jsonFactory, requestInitializer)
+        new SQLAdmin.Builder(httpTransport, jsonFactory, disableRedirects(requestInitializer))
             .setApplicationName(userAgents);
     if (config.getAdminRootUrl() != null) {
       adminApiBuilder.setRootUrl(config.getAdminRootUrl());
@@ -85,5 +92,19 @@ public class DefaultConnectionInfoRepositoryFactory implements ConnectionInfoRep
       adminApiBuilder.setUniverseDomain(config.getUniverseDomain());
     }
     return adminApiBuilder.build();
+  }
+
+  /**
+   * Wraps the request initializer so that SQL Admin API requests do not follow HTTP redirects. The
+   * SQL Admin API does not use redirects, so a redirect response is surfaced as an error instead of
+   * re-sending the request body and Authorization header to the redirect target.
+   */
+  static HttpRequestInitializer disableRedirects(HttpRequestInitializer delegate) {
+    return request -> {
+      if (delegate != null) {
+        delegate.initialize(request);
+      }
+      request.setFollowRedirects(false);
+    };
   }
 }
