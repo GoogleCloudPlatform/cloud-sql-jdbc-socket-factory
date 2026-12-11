@@ -22,6 +22,7 @@ import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
+import java.util.function.BiConsumer;
 import javax.net.ssl.TrustManagerFactory;
 
 /**
@@ -54,6 +55,14 @@ class InstanceCheckingTrustManagerFactory extends TrustManagerFactory {
   static InstanceCheckingTrustManagerFactory newInstance(
       InstanceMetadata instanceMetadata, boolean conscryptWorkaround)
       throws NoSuchAlgorithmException, KeyStoreException, CertificateException, IOException {
+    return newInstance(instanceMetadata, conscryptWorkaround, null);
+  }
+
+  static InstanceCheckingTrustManagerFactory newInstance(
+      InstanceMetadata instanceMetadata,
+      boolean conscryptWorkaround,
+      BiConsumer<String, String> onCnFallback)
+      throws NoSuchAlgorithmException, KeyStoreException, CertificateException, IOException {
 
     TrustManagerFactory delegate = TrustManagerFactory.getInstance("X.509");
     KeyStore trustedKeyStore = KeyStore.getInstance(KeyStore.getDefaultType());
@@ -68,7 +77,8 @@ class InstanceCheckingTrustManagerFactory extends TrustManagerFactory {
     // The delegate TrustManagerFactory will check the certificate chain, but will not do
     // hostname checking.
     InstanceCheckingTrustManagerFactory tmf =
-        new InstanceCheckingTrustManagerFactory(instanceMetadata, delegate, conscryptWorkaround);
+        new InstanceCheckingTrustManagerFactory(
+            instanceMetadata, delegate, conscryptWorkaround, onCnFallback);
     tmf.init(trustedKeyStore);
 
     return tmf;
@@ -77,9 +87,11 @@ class InstanceCheckingTrustManagerFactory extends TrustManagerFactory {
   private InstanceCheckingTrustManagerFactory(
       InstanceMetadata instanceMetadata,
       TrustManagerFactory delegate,
-      boolean conscryptWorkaround) {
+      boolean conscryptWorkaround,
+      BiConsumer<String, String> onCnFallback) {
     super(
-        new InstanceCheckingTrustManagerFactorySpi(instanceMetadata, delegate, conscryptWorkaround),
+        new InstanceCheckingTrustManagerFactorySpi(
+            instanceMetadata, delegate, conscryptWorkaround, onCnFallback),
         delegate.getProvider(),
         delegate.getAlgorithm());
   }

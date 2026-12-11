@@ -62,6 +62,28 @@ public class CloudSqlInstanceNameTest {
   }
 
   @Test
+  public void parseRejectsPathAndFragmentInjection() {
+    String[] invalidNames = {
+      "my-project:my-region:victim/restart#",
+      "my-project:my-region:../../other/instances/victim",
+      "my-project/evil:my-region:my-instance",
+      "..:my-project:my-region:my-instance",
+      "my-project:my-region:my-instance?foo=bar",
+      "prefix my-project:my-region:my-instance suffix",
+      "google.com:my-project:my-region:my-instance:extra",
+    };
+    for (String invalid : invalidNames) {
+      assertThat(CloudSqlInstanceName.isValidInstanceName(invalid)).isFalse();
+      assertThrows(IllegalArgumentException.class, () -> new CloudSqlInstanceName(invalid));
+    }
+
+    assertThat(CloudSqlInstanceName.isValidInstanceName("google.com:PROJECT:region-02:my-instance"))
+        .isTrue();
+    assertThat(CloudSqlInstanceName.isValidInstanceName("domain-prefix:project:region:instance"))
+        .isTrue();
+  }
+
+  @Test
   public void testValidDomains() {
     assertThat(CloudSqlInstanceName.isValidDomain("prod-db.mycompany.example.com")).isTrue();
     assertThat(CloudSqlInstanceName.isValidDomain("example.com.")).isTrue();

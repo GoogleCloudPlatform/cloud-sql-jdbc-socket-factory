@@ -65,10 +65,12 @@ public class InstanceCheckingTrustManagerFactoryTest {
             new CloudSqlInstanceName(tc.icn, tc.serverName),
             Collections.emptyMap(),
             caCerts,
-            false,
+            tc.cas,
             tc.metadataDnsName,
+            tc.metadataDnsNames,
             false,
-            null);
+            null,
+            tc.databaseVersion);
 
     InstanceCheckingTrustManagerFactory f =
         InstanceCheckingTrustManagerFactory.newInstance(instanceMetadata, false);
@@ -92,93 +94,148 @@ public class InstanceCheckingTrustManagerFactoryTest {
             new TestCase(
                 "cn match",
                 null,
+                null,
+                Collections.emptyList(),
                 "myProject:myRegion:myInstance",
                 "myProject:myInstance",
                 null,
-                true),
+                true,
+                false),
             new TestCase(
                 "cn no match",
                 null,
+                null,
+                Collections.emptyList(),
                 "myProject:myRegion:badInstance",
                 "myProject:myInstance",
                 null,
+                false,
                 false),
             new TestCase(
-                "cn empty", null, "myProject:myRegion:myInstance", "db.example.com", null, false),
+                "cn empty",
+                null,
+                null,
+                Collections.emptyList(),
+                "myProject:myRegion:myInstance",
+                "db.example.com",
+                null,
+                false,
+                false),
             new TestCase(
                 "san match",
                 "db.example.com",
+                "db.example.com",
+                Collections.singletonList("db.example.com"),
                 "myProject:myRegion:myInstance",
                 null,
                 "db.example.com",
-                true),
+                true,
+                false),
+            new TestCase(
+                "san match against secondary entry in metadata dnsNames",
+                "custom.example.com",
+                "abc123.us-central1.sql.goog",
+                Arrays.asList("abc123.us-central1.sql.goog", "custom.example.com"),
+                "myProject:myRegion:myInstance",
+                null,
+                "custom.example.com",
+                true,
+                false),
             new TestCase(
                 "san no match",
                 "bad.example.com",
+                "db.example.com",
+                Collections.singletonList("db.example.com"),
                 "myProject:myRegion:myInstance",
                 null,
                 "db.example.com",
+                false,
                 false),
             new TestCase(
                 "san empty match",
                 "empty.example.com",
+                "empty.example.com",
+                Collections.singletonList("empty.example.com"),
                 "myProject:myRegion:myInstance",
                 "",
                 null,
+                false,
                 false),
             new TestCase(
                 "san match with cn present",
                 "db.example.com",
+                "db.example.com",
+                Collections.singletonList("db.example.com"),
                 "myProject:myRegion:myInstance",
                 "myProject:myInstance",
                 "db.example.com",
-                true),
+                true,
+                false),
             new TestCase(
                 "san no match fallback to cn",
                 "db.example.com",
+                "db.example.com",
+                Collections.singletonList("db.example.com"),
                 "myProject:myRegion:myInstance",
                 "myProject:myInstance",
                 "other.example.com",
-                true),
+                true,
+                false),
             new TestCase(
                 "san empty match fallback to cn",
                 "db.example.com",
+                "db.example.com",
+                Collections.singletonList("db.example.com"),
                 "myProject:myRegion:myInstance",
                 "myProject:myInstance",
                 null,
-                true),
+                true,
+                false),
             new TestCase(
                 "san no match fallback to cn and fail",
                 "db.example.com",
+                "db.example.com",
+                Collections.singletonList("db.example.com"),
                 "myProject:myRegion:badInstance",
                 "other.example.com",
                 "myProject:myInstance",
+                false,
                 false),
             new TestCase(
-                "dotless config domain matches trailing-dot san without cn fallback",
+                "dotless config domain matches trailing-dot metadata and san",
                 "abc123.us-central1.sql.goog",
+                "abc123.us-central1.sql.goog.",
+                Collections.singletonList("abc123.us-central1.sql.goog."),
                 "myProject:myRegion:myInstance",
                 "wrongProject:wrongInstance",
                 "abc123.us-central1.sql.goog.",
-                true),
+                true,
+                false),
             new TestCase(
-                "trailing-dot config domain matches dotless san without cn fallback",
+                "trailing-dot config domain matches dotless metadata and san",
                 "abc123.us-central1.sql.goog.",
+                "abc123.us-central1.sql.goog",
+                Collections.singletonList("abc123.us-central1.sql.goog"),
                 "myProject:myRegion:myInstance",
                 "wrongProject:wrongInstance",
                 "abc123.us-central1.sql.goog",
-                true),
+                true,
+                false),
             new TestCase(
-                "case-insensitive dotless config domain matches trailing-dot san",
+                "case-insensitive config domain matches trailing-dot metadata and san",
                 "abc123.us-central1.sql.goog",
+                "ABC123.US-CENTRAL1.SQL.GOOG.",
+                Collections.singletonList("ABC123.US-CENTRAL1.SQL.GOOG."),
                 "myProject:myRegion:myInstance",
                 "wrongProject:wrongInstance",
                 "ABC123.US-CENTRAL1.SQL.GOOG.",
-                true),
+                true,
+                false),
             new TestCase(
                 "dotless metadata dnsName matches trailing-dot san without cn fallback",
                 null,
                 "abc123.us-central1.sql.goog",
+                Collections.singletonList("abc123.us-central1.sql.goog"),
                 "myProject:myRegion:myInstance",
                 "wrongProject:wrongInstance",
                 "abc123.us-central1.sql.goog.",
@@ -188,6 +245,7 @@ public class InstanceCheckingTrustManagerFactoryTest {
                 "trailing-dot metadata dnsName matches dotless san without cn fallback",
                 null,
                 "abc123.us-central1.sql.goog.",
+                Collections.singletonList("abc123.us-central1.sql.goog."),
                 "myProject:myRegion:myInstance",
                 "wrongProject:wrongInstance",
                 "abc123.us-central1.sql.goog",
@@ -196,24 +254,233 @@ public class InstanceCheckingTrustManagerFactoryTest {
             new TestCase(
                 "double trailing-dot san does not match dotless config domain",
                 "abc123.us-central1.sql.goog",
+                "abc123.us-central1.sql.goog",
+                Collections.singletonList("abc123.us-central1.sql.goog"),
                 "myProject:myRegion:myInstance",
                 "wrongProject:wrongInstance",
                 "abc123.us-central1.sql.goog..",
+                false,
                 false),
             new TestCase(
                 "single-dot metadata dnsName fails closed without cn fallback",
                 null,
                 ".",
+                Collections.singletonList("."),
                 "myProject:myRegion:myInstance",
                 "myProject:myInstance",
                 ".",
                 false,
                 false));
-    List<TestCase> casesWithCas = new ArrayList<>(cases);
+    List<TestCase> allCases = new ArrayList<>(cases);
     for (TestCase tc : cases) {
-      casesWithCas.add(tc.withCas(true));
+      allCases.add(tc.withCas(true));
     }
-    return casesWithCas;
+    // Domain-name authorization cases that depend on CAS vs legacy internal CA mode.
+    allCases.add(
+        new TestCase(
+            "unauthorized domain name with matching san rejected under shared cas (no cn)",
+            "attacker.example.com",
+            "victim.us-central1.sql.goog",
+            Collections.singletonList("victim.us-central1.sql.goog"),
+            "myProject:myRegion:victim",
+            null,
+            "attacker.example.com",
+            false,
+            true));
+    allCases.add(
+        new TestCase(
+            "unauthorized domain name with matching san and forged cn rejected under shared cas",
+            "attacker.example.com",
+            "victim.us-central1.sql.goog",
+            Collections.singletonList("victim.us-central1.sql.goog"),
+            "myProject:myRegion:victim",
+            "myProject:victim",
+            "attacker.example.com",
+            false,
+            true));
+    allCases.add(
+        new TestCase(
+            "unauthorized domain name with empty metadata dnsNames rejected under shared cas",
+            "attacker.example.com",
+            null,
+            Collections.emptyList(),
+            "myProject:myRegion:victim",
+            null,
+            "attacker.example.com",
+            false,
+            true));
+    allCases.add(
+        new TestCase(
+            "unauthorized domain name under legacy internal ca passes with matching cn",
+            "custom-txt.example.com",
+            null,
+            Collections.emptyList(),
+            "myProject:myRegion:myInstance",
+            "myProject:myInstance",
+            "custom-txt.example.com",
+            true,
+            false));
+    allCases.add(
+        new TestCase(
+            "unauthorized domain name under legacy internal ca rejected with mismatched cn despite"
+                + " matching san",
+            "attacker.example.com",
+            "victim.us-central1.sql.goog",
+            Collections.singletonList("victim.us-central1.sql.goog"),
+            "myProject:myRegion:victim",
+            "myProject:attacker",
+            "attacker.example.com",
+            false,
+            false));
+    allCases.add(
+        new TestCase(
+            "unauthorized domain name under legacy internal ca rejected with empty cn despite"
+                + " matching san",
+            "attacker.example.com",
+            "victim.us-central1.sql.goog",
+            Collections.singletonList("victim.us-central1.sql.goog"),
+            "myProject:myRegion:victim",
+            null,
+            "attacker.example.com",
+            false,
+            false));
+    // TODO: Temporary SQL Server Enterprise Plus globalPrimaryDnsName exception cases.
+    allCases.add(
+        new TestCase(
+            "sqlserver temporary exception allows globalPrimaryDnsName with empty dnsNames under"
+                + " cas",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            null,
+            Collections.emptyList(),
+            "myProject:myRegion:myInstance",
+            null,
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.",
+            true,
+            true,
+            "SQLSERVER_2022_ENTERPRISE"));
+    allCases.add(
+        new TestCase(
+            "sqlserver temporary exception allows autopush globalPrimaryDnsName with trailing dot"
+                + " and case-insensitive san",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa-autopush.goog.",
+            null,
+            Collections.emptyList(),
+            "myProject:myRegion:myInstance",
+            null,
+            "PRIMARY.123456789.3DSAHUFQB8JG4.GLOBAL.SQL-PSA-AUTOPUSH.GOOG.",
+            true,
+            true,
+            "sqlserver_2022_enterprise"));
+    allCases.add(
+        new TestCase(
+            "sqlserver temporary exception still rejects mismatched server cert san",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            null,
+            Collections.emptyList(),
+            "myProject:myRegion:myInstance",
+            null,
+            "primary.999999999.3dsahufqb8jg4.global.sql-psa.goog.",
+            false,
+            true,
+            "SQLSERVER_2022_ENTERPRISE"));
+    allCases.add(
+        new TestCase(
+            "sqlserver custom domain not in metadata still rejected under cas",
+            "db.example-customer.com",
+            "victim.us-central1.sql.goog",
+            Collections.singletonList("victim.us-central1.sql.goog"),
+            "myProject:myRegion:victim",
+            null,
+            "db.example-customer.com",
+            false,
+            true,
+            "SQLSERVER_2022_ENTERPRISE"));
+    allCases.add(
+        new TestCase(
+            "postgres does not get sqlserver globalPrimaryDnsName exception",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            null,
+            Collections.emptyList(),
+            "myProject:myRegion:myInstance",
+            null,
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.",
+            false,
+            true,
+            "POSTGRES_15"));
+    allCases.add(
+        new TestCase(
+            "mysql does not get sqlserver globalPrimaryDnsName exception",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            null,
+            Collections.emptyList(),
+            "myProject:myRegion:myInstance",
+            null,
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.",
+            false,
+            true,
+            "MYSQL_8_0"));
+    allCases.add(
+        new TestCase(
+            "sqlserver subdomain spoof of globalPrimaryDnsName rejected under cas",
+            "evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            null,
+            Collections.emptyList(),
+            "myProject:myRegion:myInstance",
+            null,
+            "evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            false,
+            true,
+            "SQLSERVER_2022_ENTERPRISE"));
+    allCases.add(
+        new TestCase(
+            "unauthorized google-managed write endpoint rejected under legacy internal ca despite"
+                + " matching cn",
+            "cluster1.victimproj.global.sql-psc.goog",
+            "attacker.attackerproj.us-central1.sql-psc.goog",
+            Collections.singletonList("attacker.attackerproj.us-central1.sql-psc.goog"),
+            "myProject:myRegion:myInstance",
+            "myProject:myInstance",
+            "attacker.attackerproj.us-central1.sql-psc.goog",
+            false,
+            false));
+    allCases.add(
+        new TestCase(
+            "unauthorized google-managed regional dns name rejected under legacy internal ca"
+                + " despite matching cn",
+            "victim.victimproj.us-central1.sql-psa.goog",
+            "attacker.attackerproj.us-central1.sql-psa.goog",
+            Collections.singletonList("attacker.attackerproj.us-central1.sql-psa.goog"),
+            "myProject:myRegion:myInstance",
+            "myProject:myInstance",
+            "attacker.attackerproj.us-central1.sql-psa.goog",
+            false,
+            false));
+    allCases.add(
+        new TestCase(
+            "authorized google-managed dns name under legacy internal ca still falls back to"
+                + " matching cn when cert lacks san",
+            "victim.victimproj.us-central1.sql-psa.goog",
+            "victim.victimproj.us-central1.sql-psa.goog.",
+            Collections.singletonList("victim.victimproj.us-central1.sql-psa.goog."),
+            "myProject:myRegion:myInstance",
+            "myProject:myInstance",
+            "uid.myRegion.sql.goog",
+            true,
+            false));
+    allCases.add(
+        new TestCase(
+            "sqlserver temporary exception under legacy internal ca rejects cn fallback when cert"
+                + " lacks globalPrimaryDnsName san",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            null,
+            Collections.emptyList(),
+            "myProject:myRegion:myInstance",
+            "myProject:myInstance",
+            "attacker.us-central1.sql.goog",
+            false,
+            false,
+            "SQLSERVER_2022_ENTERPRISE"));
+    return allCases;
   }
 
   private static class TestCase {
@@ -222,10 +489,10 @@ public class InstanceCheckingTrustManagerFactoryTest {
 
     /** connector configuration domain name. */
     private final String serverName;
-
-    /** instance metadata dnsName. */
+    /** instance metadata primary dnsName. */
     private final String metadataDnsName;
-
+    /** instance metadata authoritative dnsNames list. */
+    private final List<String> metadataDnsNames;
     /** connector configuration instance name. */
     private final String icn;
 
@@ -240,33 +507,47 @@ public class InstanceCheckingTrustManagerFactoryTest {
 
     private final boolean cas;
 
+    private final String databaseVersion;
+
     private TestCase(
-        String desc, String serverName, String icn, String cn, String san, boolean valid) {
-      this(desc, serverName, null, icn, cn, san, valid, false);
+        String desc,
+        String serverName,
+        String metadataDnsName,
+        List<String> metadataDnsNames,
+        String icn,
+        String cn,
+        String san,
+        boolean valid,
+        boolean cas) {
+      this(desc, serverName, metadataDnsName, metadataDnsNames, icn, cn, san, valid, cas, "");
     }
 
     private TestCase(
         String desc,
         String serverName,
         String metadataDnsName,
+        List<String> metadataDnsNames,
         String icn,
         String cn,
         String san,
         boolean valid,
-        boolean cas) {
+        boolean cas,
+        String databaseVersion) {
       this.desc = desc;
       this.serverName = serverName;
       this.metadataDnsName = metadataDnsName;
+      this.metadataDnsNames = metadataDnsNames;
       this.icn = icn;
       this.cn = cn;
       this.san = san;
       this.valid = valid;
       this.cas = cas;
+      this.databaseVersion = databaseVersion;
     }
 
     @Override
     public String toString() {
-      return desc;
+      return desc + (cas ? " (cas)" : " (legacy)");
     }
 
     private TestCase withCas(boolean cas) {
@@ -274,11 +555,13 @@ public class InstanceCheckingTrustManagerFactoryTest {
           this.desc,
           this.serverName,
           this.metadataDnsName,
+          this.metadataDnsNames,
           this.icn,
           this.cn,
           this.san,
           this.valid,
-          cas);
+          cas,
+          this.databaseVersion);
     }
   }
 }

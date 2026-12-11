@@ -234,6 +234,120 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
   }
 
   @Test
+  public void connect_SqlDataWithAuthorizedDomain_succeedsAndCaches()
+      throws IOException, InterruptedException {
+    FakeSqlDataService sqlDataService = new FakeSqlDataService();
+    String domain = "write.cluster.global.sql-psc.goog";
+    AtomicInteger connectSettingsCalls = new AtomicInteger();
+
+    HttpTransport transport =
+        fakeConnectSettingsTransport(
+            connectSettingsCalls,
+            Collections.singletonList(
+                new DnsNameMapping()
+                    .setName(domain + ".")
+                    .setConnectionType("PRIVATE_SERVICE_CONNECT")
+                    .setDnsScope("CLUSTER")),
+            null,
+            "GOOGLE_MANAGED_CAS_CA");
+
+    ConnectionConfig config =
+        new ConnectionConfig.Builder().withDomainName(domain).withIpTypes("SQL_DATA").build();
+
+    Connector connector =
+        newConnectorWithSqlDataAndTransport(
+            config.getConnectorConfig(),
+            domain,
+            "myProject:myRegion:myInstance",
+            sqlDataService,
+            transport);
+
+    for (int i = 0; i < 2; i++) {
+      try (Socket socket = connector.connect(config, TEST_MAX_REFRESH_MS)) {
+        assertThat(socket).isNotNull();
+        StreamSqlDataRequest receivedRequest = sqlDataService.requests.poll(5, TimeUnit.SECONDS);
+        assertThat(receivedRequest).isNotNull();
+        assertThat(receivedRequest.hasStartSession()).isTrue();
+      }
+    }
+    assertThat(connectSettingsCalls.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void connect_SqlDataWithUnauthorizedDomain_rejectsBeforeOpeningStream()
+      throws IOException {
+    FakeSqlDataService sqlDataService = new FakeSqlDataService();
+    String domain = "write.victim.global.sql-psc.goog";
+    AtomicInteger connectSettingsCalls = new AtomicInteger();
+
+    HttpTransport transport =
+        fakeConnectSettingsTransport(
+            connectSettingsCalls,
+            Collections.singletonList(
+                new DnsNameMapping()
+                    .setName("rogue.12345.myRegion.sql-psc.goog.")
+                    .setConnectionType("PRIVATE_SERVICE_CONNECT")
+                    .setDnsScope("INSTANCE")),
+            null,
+            "GOOGLE_MANAGED_INTERNAL_CA");
+
+    ConnectionConfig config =
+        new ConnectionConfig.Builder().withDomainName(domain).withIpTypes("SQL_DATA").build();
+
+    Connector connector =
+        newConnectorWithSqlDataAndTransport(
+            config.getConnectorConfig(),
+            domain,
+            "myProject:myRegion:myInstance",
+            sqlDataService,
+            transport);
+
+    SSLHandshakeException ex =
+        assertThrows(
+            SSLHandshakeException.class, () -> connector.connect(config, TEST_MAX_REFRESH_MS));
+    assertThat(ex).hasMessageThat().contains("not in authorized DNS names");
+    assertThat(sqlDataService.requests).isEmpty();
+    assertThat(connectSettingsCalls.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void connect_SqlDataWithSpoofedGoogleCustomSan_rejectsBeforeOpeningStream()
+      throws IOException {
+    FakeSqlDataService sqlDataService = new FakeSqlDataService();
+    String domain = "write.victim.global.sql-psc.goog";
+    AtomicInteger connectSettingsCalls = new AtomicInteger();
+
+    HttpTransport transport =
+        fakeConnectSettingsTransport(
+            connectSettingsCalls,
+            Collections.singletonList(
+                new DnsNameMapping()
+                    .setName("rogue.12345.myRegion.sql-psc.goog.")
+                    .setConnectionType("PRIVATE_SERVICE_CONNECT")
+                    .setDnsScope("INSTANCE")),
+            Collections.singletonList(domain),
+            "CUSTOMER_MANAGED_CAS_CA");
+
+    ConnectionConfig config =
+        new ConnectionConfig.Builder().withDomainName(domain).withIpTypes("SQL_DATA").build();
+
+    Connector connector =
+        newConnectorWithSqlDataAndTransport(
+            config.getConnectorConfig(),
+            domain,
+            "myProject:myRegion:myInstance",
+            sqlDataService,
+            transport);
+
+    SSLHandshakeException ex =
+        assertThrows(
+            SSLHandshakeException.class, () -> connector.connect(config, TEST_MAX_REFRESH_MS));
+    assertThat(ex).hasMessageThat().contains("not in authorized DNS names");
+    assertThat(sqlDataService.requests).isEmpty();
+    assertThat(connectSettingsCalls.get()).isEqualTo(1);
+  }
+
+  @Test
   public void connect_SqlDataFallback() throws IOException, InterruptedException {
     FakeSqlDataService sqlDataService = new FakeSqlDataService();
     sqlDataService.failHandshake = true; // Force fallback
@@ -705,15 +819,167 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
 
     int port = sslServer.start(PUBLIC_IP);
 
+    // FakeSslServer serves the legacy non-CAS certificate with CN="myProject:myInstance".
     Connector c =
         newConnector(
             config.getConnectorConfig(),
             port,
             "db.example.com",
             "myProject:myRegion:myInstance",
-            true);
+            false);
 
     c.connect(config, TEST_MAX_REFRESH_MS);
+  }
+
+  @Test
+  public void create_successfulConnectionWithCustomSubjectAlternativeName() throws Exception {
+    X509Certificate[] customSanCertChain =
+        TestKeys.createServerCertificate(null, "custom-san.example.com", true);
+    FakeSslServer sslServer =
+        new FakeSslServer(TestKeys.getServerKeyPair().getPrivate(), customSanCertChain);
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withDomainName("custom-san.example.com")
+            .withIpTypes("PRIMARY")
+            .build();
+
+    int port = sslServer.start(PUBLIC_IP);
+
+    ConnectionInfoRepositoryFactory factory =
+        new StubConnectionInfoRepositoryFactory(
+            fakeSuccessHttpTransport(
+                TestKeys.getCasServerCertChainPem(),
+                Duration.ofSeconds(0),
+                null,
+                true,
+                false,
+                null,
+                Collections.singletonList(
+                    new DnsNameMapping()
+                        .setName("victim.my-region.sql.goog")
+                        .setConnectionType("PUBLIC")
+                        .setDnsScope("INSTANCE")),
+                Collections.singletonList("custom-san.example.com")));
+    DnsResolver dnsResolver =
+        new MockDnsResolver("custom-san.example.com", "myProject:myRegion:myInstance");
+    Connector c =
+        new Connector(
+            config.getConnectorConfig(),
+            factory,
+            stubCredentialFactoryProvider.getInstanceCredentialFactory(config.getConnectorConfig()),
+            defaultExecutor,
+            clientKeyPair,
+            10,
+            TEST_MAX_REFRESH_MS,
+            port,
+            dnsResolver,
+            new ProtocolHandler("test"));
+
+    Socket socket = c.connect(config, TEST_MAX_REFRESH_MS);
+    assertThat(readLine(socket)).isEqualTo(SERVER_MESSAGE);
+  }
+
+  @Test
+  public void create_rejectsGoogleManagedDomainInCustomSubjectAlternativeNames() throws Exception {
+    String spoofedWriteEndpoint = "cluster1.victimproj.global.sql-psc.goog";
+    X509Certificate[] spoofedCertChain =
+        TestKeys.createServerCertificate(null, spoofedWriteEndpoint, true);
+    FakeSslServer attackerServer =
+        new FakeSslServer(TestKeys.getServerKeyPair().getPrivate(), spoofedCertChain);
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withDomainName(spoofedWriteEndpoint)
+            .withIpTypes("PRIMARY")
+            .build();
+
+    int port = attackerServer.start(PUBLIC_IP);
+
+    // Attacker BYOCA instance puts the victim's Google-managed write endpoint into
+    // customSubjectAlternativeNames, which must be ignored by the connector.
+    ConnectionInfoRepositoryFactory factory =
+        new StubConnectionInfoRepositoryFactory(
+            fakeSuccessHttpTransport(
+                TestKeys.getCasServerCertChainPem(),
+                Duration.ofSeconds(0),
+                null,
+                true,
+                false,
+                null,
+                Collections.singletonList(
+                    new DnsNameMapping()
+                        .setName("attacker.attackerproj.my-region.sql-psc.goog")
+                        .setConnectionType("PRIVATE_SERVICE_CONNECT")
+                        .setDnsScope("INSTANCE")),
+                Collections.singletonList(spoofedWriteEndpoint)));
+    DnsResolver dnsResolver =
+        new MockDnsResolver(spoofedWriteEndpoint, "myProject:myRegion:myInstance");
+    Connector c =
+        new Connector(
+            config.getConnectorConfig(),
+            factory,
+            stubCredentialFactoryProvider.getInstanceCredentialFactory(config.getConnectorConfig()),
+            defaultExecutor,
+            clientKeyPair,
+            10,
+            TEST_MAX_REFRESH_MS,
+            port,
+            dnsResolver,
+            new ProtocolHandler("test"));
+
+    assertThrows(IOException.class, () -> c.connect(config, TEST_MAX_REFRESH_MS));
+  }
+
+  @Test
+  public void create_rejectsUnverifiedDomainNameUnderSharedCasCa() throws Exception {
+    // Attacker server shares the same CAS CA chain and legitimately holds a server cert for
+    // attacker.example.com (with empty CN, as issued by Cloud SQL CAS).
+    X509Certificate[] attackerCertChain =
+        TestKeys.createServerCertificate(null, "attacker.example.com", true);
+    FakeSslServer attackerServer =
+        new FakeSslServer(TestKeys.getServerKeyPair().getPrivate(), attackerCertChain);
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withDomainName("attacker.example.com")
+            .withIpTypes("PRIMARY")
+            .build();
+
+    int port = attackerServer.start(PUBLIC_IP);
+
+    // Admin API metadata is for victim (myProject:myRegion:myInstance), whose authoritative
+    // DNS names do NOT include attacker.example.com.
+    ConnectionInfoRepositoryFactory factory =
+        new StubConnectionInfoRepositoryFactory(
+            fakeSuccessHttpTransport(
+                TestKeys.getCasServerCertChainPem(),
+                Duration.ofSeconds(0),
+                null,
+                true,
+                false,
+                null,
+                Collections.singletonList(
+                    new DnsNameMapping()
+                        .setName("victim.my-region.sql.goog")
+                        .setConnectionType("PUBLIC")
+                        .setDnsScope("INSTANCE")),
+                null));
+    DnsResolver dnsResolver =
+        new MockDnsResolver("attacker.example.com", "myProject:myRegion:myInstance");
+    Connector c =
+        new Connector(
+            config.getConnectorConfig(),
+            factory,
+            stubCredentialFactoryProvider.getInstanceCredentialFactory(config.getConnectorConfig()),
+            defaultExecutor,
+            clientKeyPair,
+            10,
+            TEST_MAX_REFRESH_MS,
+            port,
+            dnsResolver,
+            new ProtocolHandler("test"));
+
+    SSLHandshakeException ex =
+        assertThrows(SSLHandshakeException.class, () -> c.connect(config, TEST_MAX_REFRESH_MS));
+    assertThat(ex).hasMessageThat().contains("not in authorized DNS names");
   }
 
   @Test
@@ -766,7 +1032,7 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
 
     ConnectionConfig config =
         new ConnectionConfig.Builder()
-            .withDomainName("example.com")
+            .withDomainName("db.example.com")
             .withIpTypes(Collections.singletonList(IpType.PRIVATE))
             .build();
 
@@ -823,7 +1089,7 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
 
     ConnectionConfig config =
         new ConnectionConfig.Builder()
-            .withDomainName("example.com")
+            .withDomainName("db.example.com")
             .withIpTypes(Collections.singletonList(IpType.PRIVATE))
             .build();
 
@@ -1450,6 +1716,82 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
         dnsResolver,
         new ProtocolHandler("test"),
         sqlDataClient);
+  }
+
+  private Connector newConnectorWithSqlDataAndTransport(
+      ConnectorConfig config,
+      String domainName,
+      String instanceName,
+      FakeSqlDataService sqlDataService,
+      HttpTransport transport)
+      throws IOException {
+    String serverName = InProcessServerBuilder.generateName();
+    grpcCleanup.register(
+        InProcessServerBuilder.forName(serverName)
+            .directExecutor()
+            .addService(sqlDataService)
+            .build()
+            .start());
+
+    io.grpc.ManagedChannel channel =
+        grpcCleanup.register(InProcessChannelBuilder.forName(serverName).directExecutor().build());
+
+    CredentialFactory credentialFactory =
+        stubCredentialFactoryProvider.getInstanceCredentialFactory(config);
+    SqlDataClient sqlDataClient =
+        new SqlDataClient(config, credentialFactory, "test-agent", channel);
+    ConnectionInfoRepositoryFactory factory = new StubConnectionInfoRepositoryFactory(transport);
+    DnsResolver dnsResolver = new MockDnsResolver(domainName, instanceName);
+
+    return new Connector(
+        config,
+        factory,
+        credentialFactory,
+        defaultExecutor,
+        clientKeyPair,
+        10,
+        TEST_MAX_REFRESH_MS,
+        0,
+        null,
+        dnsResolver,
+        new ProtocolHandler("test"),
+        sqlDataClient);
+  }
+
+  private static HttpTransport fakeConnectSettingsTransport(
+      AtomicInteger connectSettingsCalls,
+      List<DnsNameMapping> dnsNames,
+      List<String> customSans,
+      String serverCaMode) {
+    final JsonFactory jsonFactory = new GsonFactory();
+    return new MockHttpTransport() {
+      @Override
+      public LowLevelHttpRequest buildRequest(String method, String url) {
+        return new MockLowLevelHttpRequest() {
+          @Override
+          public LowLevelHttpResponse execute() throws IOException {
+            MockLowLevelHttpResponse response = new MockLowLevelHttpResponse();
+            if (method.equals("GET") && url.contains("connectSettings")) {
+              connectSettingsCalls.incrementAndGet();
+              ConnectSettings settings =
+                  new ConnectSettings()
+                      .setBackendType("SECOND_GEN")
+                      .setDatabaseVersion("POSTGRES_15")
+                      .setRegion("myRegion")
+                      .setServerCaMode(serverCaMode)
+                      .setDnsNames(dnsNames)
+                      .setCustomSubjectAlternativeNames(customSans);
+              settings.setFactory(jsonFactory);
+              response
+                  .setContent(settings.toPrettyString())
+                  .setContentType(Json.MEDIA_TYPE)
+                  .setStatusCode(HttpStatusCodes.STATUS_CODE_OK);
+            }
+            return response;
+          }
+        };
+      }
+    };
   }
 
   @Test

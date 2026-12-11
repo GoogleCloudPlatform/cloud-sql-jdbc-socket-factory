@@ -25,6 +25,8 @@ import com.google.common.util.concurrent.ListeningScheduledExecutorService;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.security.KeyPair;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -41,9 +43,15 @@ public class DnsInstanceConnectionNameResolverTest {
   private static class FakeDnsResolver implements DnsResolver {
     private final Map<String, Collection<String>> txtEntries = new HashMap<>();
     private final Map<String, String> cnameEntries = new HashMap<>();
+    private final List<String> txtQueries = new ArrayList<>();
+    private final List<String> cnameQueries = new ArrayList<>();
 
     public void putTxt(String name, String value) {
       txtEntries.put(name, Collections.singletonList(value));
+    }
+
+    public void putTxts(String name, Collection<String> values) {
+      txtEntries.put(name, values);
     }
 
     public void putCname(String name, String target) {
@@ -52,6 +60,7 @@ public class DnsInstanceConnectionNameResolverTest {
 
     @Override
     public Collection<String> resolveTxt(String domainName) throws NameNotFoundException {
+      txtQueries.add(domainName);
       if (txtEntries.containsKey(domainName)) {
         return txtEntries.get(domainName);
       }
@@ -65,6 +74,7 @@ public class DnsInstanceConnectionNameResolverTest {
 
     @Override
     public String resolveCname(String domainName) throws NameNotFoundException {
+      cnameQueries.add(domainName);
       if (cnameEntries.containsKey(domainName)) {
         return cnameEntries.get(domainName);
       }
@@ -208,7 +218,9 @@ public class DnsInstanceConnectionNameResolverTest {
         new DnsInstanceConnectionNameResolver(fakeDns, new FakeConnectionInfoRepository());
     CloudSqlInstanceName name = resolver.resolve(dnsName);
     assertThat(name.getConnectionName()).isEqualTo("my-project:my-region:my-instance");
-    assertThat(name.getDomainName()).isEqualTo(cname3);
+    // Preserves originally configured dnsName so TLS verification always validates the
+    // user-configured domain rather than an untrusted CNAME target.
+    assertThat(name.getDomainName()).isEqualTo(dnsName);
   }
 
   @Test
@@ -256,5 +268,84 @@ public class DnsInstanceConnectionNameResolverTest {
     IllegalArgumentException ex =
         assertThrows(IllegalArgumentException.class, () -> resolver.resolve("name1.example.com"));
     assertThat(ex.getMessage()).contains("CNAME lookup limit exceeded");
+  }
+
+  @Test
+  public void testResolve_failsClosedOnAmbiguousMultiTxt() {
+    FakeDnsResolver fakeDns = new FakeDnsResolver();
+    fakeDns.putTxts(
+        "ambiguous.example.com",
+        Arrays.asList("aaa-attacker:us-central1:rogue", "my-project:us-central1:victim"));
+
+    DnsInstanceConnectionNameResolver resolver =
+        new DnsInstanceConnectionNameResolver(fakeDns, new FakeConnectionInfoRepository());
+    IllegalArgumentException ex =
+        assertThrows(
+            IllegalArgumentException.class, () -> resolver.resolve("ambiguous.example.com"));
+    assertThat(ex.getMessage()).contains("Multiple valid Cloud SQL instance connection names");
+  }
+
+  @Test
+  public void testResolve_ignoresNonIcnTxtAndDeduplicatesIdenticalIcns() {
+    FakeDnsResolver fakeDns = new FakeDnsResolver();
+    fakeDns.putTxts(
+        "mixed.example.com",
+        Arrays.asList(
+            "v=spf1 include:_spf.google.com ~all",
+            "my-project:us-central1:my-instance",
+            "my-project:us-central1:my-instance"));
+
+    DnsInstanceConnectionNameResolver resolver =
+        new DnsInstanceConnectionNameResolver(fakeDns, new FakeConnectionInfoRepository());
+    CloudSqlInstanceName name = resolver.resolve("mixed.example.com");
+    assertThat(name.getConnectionName()).isEqualTo("my-project:us-central1:my-instance");
+    assertThat(name.getDomainName()).isEqualTo("mixed.example.com");
+  }
+
+  @Test
+  public void testResolve_prefersCnameOverForgedTxt() {
+    String dnsName = "db.example.com";
+    String cnameTarget = "0123456789ab.fedcba9876543.europe-north2.sql-psc.goog";
+    String realConnectionName = "victim-project:europe-north2:victim-instance";
+
+    FakeConnectionInfoRepository fakeRepo = new FakeConnectionInfoRepository();
+    fakeRepo.putResolution("europe-north2", cnameTarget + ".", realConnectionName);
+
+    FakeDnsResolver fakeDns = new FakeDnsResolver();
+    fakeDns.putCname(dnsName, cnameTarget);
+    fakeDns.putTxt(dnsName, "attacker-project:us-central1:rogue-instance");
+
+    DnsInstanceConnectionNameResolver resolver =
+        new DnsInstanceConnectionNameResolver(fakeDns, fakeRepo);
+    CloudSqlInstanceName name = resolver.resolve(dnsName);
+    assertThat(name.getConnectionName()).isEqualTo(realConnectionName);
+    assertThat(name.getDomainName()).isEqualTo(dnsName);
+  }
+
+  @Test
+  public void testResolve_preservesTrailingDotAndCnameTargets() {
+    // Non-trailing-dot input is passed through unchanged (allowing search domains).
+    FakeDnsResolver relativeDns = new FakeDnsResolver();
+    relativeDns.putTxt("db.example.com", "my-project:my-region:my-instance");
+    DnsInstanceConnectionNameResolver relativeResolver =
+        new DnsInstanceConnectionNameResolver(relativeDns, new FakeConnectionInfoRepository());
+    CloudSqlInstanceName relativeResult = relativeResolver.resolve("db.example.com");
+    assertThat(relativeResult.getDomainName()).isEqualTo("db.example.com");
+    assertThat(relativeDns.cnameQueries).containsExactly("db.example.com");
+    assertThat(relativeDns.txtQueries).containsExactly("db.example.com");
+
+    // Trailing-dot input and absolute CNAME targets preserve trailing dots across hops.
+    FakeDnsResolver fqdnDns = new FakeDnsResolver();
+    fqdnDns.putCname("write.cluster.global.sql-psc.goog.", "target.example.com.");
+    fqdnDns.putTxt("target.example.com.", "my-project:my-region:my-instance");
+    DnsInstanceConnectionNameResolver fqdnResolver =
+        new DnsInstanceConnectionNameResolver(fqdnDns, new FakeConnectionInfoRepository());
+    CloudSqlInstanceName fqdnResult = fqdnResolver.resolve("write.cluster.global.sql-psc.goog.");
+    assertThat(fqdnResult.getConnectionName()).isEqualTo("my-project:my-region:my-instance");
+    assertThat(fqdnResult.getDomainName()).isEqualTo("write.cluster.global.sql-psc.goog.");
+    assertThat(fqdnDns.cnameQueries)
+        .containsExactly("write.cluster.global.sql-psc.goog.", "target.example.com.")
+        .inOrder();
+    assertThat(fqdnDns.txtQueries).containsExactly("target.example.com.");
   }
 }

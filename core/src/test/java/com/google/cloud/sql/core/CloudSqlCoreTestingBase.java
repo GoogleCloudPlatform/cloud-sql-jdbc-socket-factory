@@ -183,6 +183,19 @@ public class CloudSqlCoreTestingBase {
       boolean psc,
       String legacyDnsName,
       List<DnsNameMapping> dnsNames) {
+    return fakeSuccessHttpTransport(
+        serverCert, certDuration, baseUrl, cas, psc, legacyDnsName, dnsNames, null);
+  }
+
+  MockHttpTransport fakeSuccessHttpTransport(
+      String serverCert,
+      Duration certDuration,
+      String baseUrl,
+      boolean cas,
+      boolean psc,
+      String legacyDnsName,
+      List<DnsNameMapping> dnsNames,
+      List<String> customSubjectAlternativeNames) {
     final JsonFactory jsonFactory = new GsonFactory();
     return new MockHttpTransport() {
       @Override
@@ -221,6 +234,7 @@ public class CloudSqlCoreTestingBase {
                       .setPscEnabled(psc ? Boolean.TRUE : null)
                       .setDnsName(legacyDnsName)
                       .setDnsNames(dnsNames)
+                      .setCustomSubjectAlternativeNames(customSubjectAlternativeNames)
                       .setServerCaMode(
                           cas ? "GOOGLE_MANAGED_CAS_CA" : "GOOGLE_MANAGED_INTERNAL_CA");
               settings.setFactory(jsonFactory);

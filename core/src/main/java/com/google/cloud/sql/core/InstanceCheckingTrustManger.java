@@ -23,11 +23,16 @@ import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
+import java.util.function.BiConsumer;
+import java.util.regex.Pattern;
 import javax.naming.InvalidNameException;
 import javax.naming.ldap.LdapName;
 import javax.naming.ldap.Rdn;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.X509ExtendedTrustManager;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * InstanceCheckingTrustManger implements custom TLS verification logic to gracefully and securely
@@ -39,11 +44,17 @@ import javax.net.ssl.X509ExtendedTrustManager;
  * <ol>
  *   <li>Verify the server cert CA, using the CA certs from the instance metadata. Reject the
  *       certificate if the CA is invalid. This is delegated to the default JSSE TLS provider.
- *   <li>Check that the server cert contains a SubjectAlternativeName matching the DNS name in the
- *       connector configuration OR the DNS Name from the instance metadata
+ *   <li>If the connector was configured with a domain name (or resolved one via DNS), verify that
+ *       the domain name appears in the target instance's authoritative Admin API metadata ({@code
+ *       dnsNames}, legacy {@code dnsName}, or {@code customSubjectAlternativeNames}). Under shared
+ *       CAS CA pools, unverified domain names must not be accepted via SAN matching: reject
+ *       immediately for CAS-managed certificates, or fall back strictly to Subject.CN matching for
+ *       legacy per-instance internal CA certificates.
+ *   <li>Check that the server cert contains a SubjectAlternativeName matching the authorized domain
+ *       name in the connector configuration OR the DNS name from the instance metadata.
  *   <li>If the SubjectAlternativeName does not match, and if the server cert Subject.CN field is
  *       not empty, check that the Subject.CN field contains the instance name. Reject the
- *       certificate if both the #2 SAN check and #3 CN checks fail.
+ *       certificate if both the SAN check and CN checks fail.
  * </ol>
  *
  * <p>To summarize the deviations from standard TLS hostname verification:
@@ -59,13 +70,59 @@ import javax.net.ssl.X509ExtendedTrustManager;
  * fall back to validating the hostname using the instance name in the Subject.CN field.
  */
 class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
+  // TODO: Remove this temporary pattern once ConnectSettings.dnsNames
+  // includes SQL Server Enterprise Plus globalPrimaryDnsName in production.
+  private static final Pattern SQL_SERVER_GLOBAL_PRIMARY_DNS_PATTERN =
+      Pattern.compile(
+          "^primary\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+              + "\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+              + "\\.global\\.sql-psa(?:-autopush)?\\.goog$");
+
+  // Matches Google-managed Cloud SQL DNS suffixes (*.sql.goog, *.sql-psa.goog, *.sql-psc.goog,
+  // *.sql-psa-autopush.goog, etc.). These domains must only be authorized via
+  // ConnectSettings.dnsNames/dnsName (never via customSubjectAlternativeNames) and must never
+  // fall back to Subject.CN verification when absent from ConnectSettings.
+  private static final Pattern GOOGLE_MANAGED_CLOUD_SQL_DNS_PATTERN =
+      Pattern.compile("^[^.\\s]+(?:\\.[^.\\s]+)*\\.sql(?:-[a-z0-9-]+)?\\.goog$");
+
+  private static final Logger logger = LoggerFactory.getLogger(InstanceCheckingTrustManger.class);
+
   private final X509ExtendedTrustManager tm;
   private final InstanceMetadata instanceMetadata;
+  private final BiConsumer<String, String> onCnFallback;
 
   public InstanceCheckingTrustManger(
       InstanceMetadata instanceMetadata, X509ExtendedTrustManager tm) {
+    this(instanceMetadata, tm, InstanceCheckingTrustManger::logCnFallbackWarning);
+  }
+
+  public InstanceCheckingTrustManger(
+      InstanceMetadata instanceMetadata,
+      X509ExtendedTrustManager tm,
+      BiConsumer<String, String> onCnFallback) {
     this.instanceMetadata = instanceMetadata;
     this.tm = tm;
+    this.onCnFallback =
+        onCnFallback != null ? onCnFallback : InstanceCheckingTrustManger::logCnFallbackWarning;
+  }
+
+  static String formatCnFallbackWarning(String domainName, String instanceConnectionName) {
+    return String.format(
+        "Insecure DNS configuration for \"%s\" on Cloud SQL instance \"%s\": "
+            + "server certificate could not verify the configured hostname and fell back to"
+            + " Subject CN. To secure this connection, configure a custom SAN using"
+            + " CUSTOMER_MANAGED_CAS_CA or connect using an instance connection name or"
+            + " Google-managed DNS name.",
+        domainName, instanceConnectionName);
+  }
+
+  static void logCnFallbackWarning(String domainName, String instanceConnectionName) {
+    logger.warn(formatCnFallbackWarning(domainName, instanceConnectionName));
+  }
+
+  static String normalizeDnsName(String name) {
+    String stripped = stripTrailingDot(name);
+    return stripped == null ? "" : stripped.toLowerCase(Locale.ROOT);
   }
 
   @Override
@@ -115,30 +172,110 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
       throw new CertificateException("Subject is missing");
     }
 
-    final String dns;
-    if (!Strings.isNullOrEmpty(instanceMetadata.getInstanceName().getDomainName())) {
-      // If the connector is configured using a DNS name, validate the DNS name from the connector
-      // config.
-      dns = instanceMetadata.getInstanceName().getDomainName();
+    final String domainName = instanceMetadata.getInstanceName().getDomainName();
+    if (!Strings.isNullOrEmpty(domainName)) {
+      // If the connector is configured using a DNS name, verify that it appears in the target
+      // instance's authoritative Admin API metadata (dnsNames, legacy dnsName, or non-Google
+      // customSubjectAlternativeNames) before accepting a SAN match. This prevents cross-instance
+      // impersonation under shared CAS CA pools and write-endpoint CNAME DNS poisoning against
+      // legacy internal-CA instances.
+      boolean authorized = isAuthorizedDomainName(domainName);
+      boolean tempSqlServerException =
+          !authorized && isTemporarySqlServerGlobalPrimaryException(domainName);
+      if (!authorized && !tempSqlServerException) {
+        if (instanceMetadata.isCasManagedCertificate()
+            || isGoogleManagedCloudSqlDomain(domainName)) {
+          throw new CertificateException(
+              "Server certificate does not contain expected name '"
+                  + domainName
+                  + "' (not in authorized DNS names) for Cloud SQL instance "
+                  + instanceMetadata.getInstanceName());
+        }
+        try {
+          checkCn(chain);
+          onCnFallback.accept(domainName, instanceMetadata.getInstanceName().getConnectionName());
+          return;
+        } catch (CertificateException e) {
+          throw new CertificateException(
+              "Server certificate does not contain expected name '"
+                  + domainName
+                  + "' (not in authorized DNS names) for Cloud SQL instance "
+                  + instanceMetadata.getInstanceName(),
+              e);
+        }
+      }
+      checkSan(domainName, chain, !tempSqlServerException, true);
     } else if (!Strings.isNullOrEmpty(instanceMetadata.getDnsName())) {
       // If the connector is configured with an instance name, validate the DNS name from
       // the instance metadata.
-      dns = instanceMetadata.getDnsName();
+      checkSan(instanceMetadata.getDnsName(), chain, true, false);
     } else {
-      dns = null;
-    }
-
-    // If the instance metadata does not contain a domain name, and the connector was not
-    // configured with a domain name, use legacy CN validation.
-    if (dns == null) {
+      // If the instance metadata does not contain a domain name, and the connector was not
+      // configured with a domain name, use legacy CN validation.
       checkCn(chain);
-    } else {
-      // If there is a DNS name, check the Subject Alternative Names.
-      checkSan(dns, chain);
     }
   }
 
-  private void checkSan(String dns, X509Certificate[] chain) throws CertificateException {
+  private boolean isAuthorizedDomainName(String domainName) {
+    return isAuthorizedDomainName(
+        domainName, instanceMetadata.getDnsNames(), instanceMetadata.getDnsName());
+  }
+
+  static boolean isAuthorizedDomainName(
+      String domainName, List<String> allowedDnsNames, String legacyDnsName) {
+    String normalizedDomain = stripTrailingDot(domainName);
+    if (Strings.isNullOrEmpty(normalizedDomain)) {
+      return false;
+    }
+    if (allowedDnsNames != null) {
+      for (String allowed : allowedDnsNames) {
+        String normalizedAllowed = stripTrailingDot(allowed);
+        if (!Strings.isNullOrEmpty(normalizedAllowed)
+            && normalizedAllowed.equalsIgnoreCase(normalizedDomain)) {
+          return true;
+        }
+      }
+    }
+    String metadataDnsName = stripTrailingDot(legacyDnsName);
+    return !Strings.isNullOrEmpty(metadataDnsName)
+        && metadataDnsName.equalsIgnoreCase(normalizedDomain);
+  }
+
+  /**
+   * Temporary exception allowing SQL Server Enterprise Plus PSA globalPrimaryDnsName write
+   * endpoints before ConnectSettings.dnsNames includes them in production.
+   *
+   * <p>TODO: Remove this temporary exception once ConnectSettings.dnsNames includes
+   * globalPrimaryDnsName in production.
+   */
+  private boolean isTemporarySqlServerGlobalPrimaryException(String domainName) {
+    String dbVersion = instanceMetadata.getDatabaseVersion();
+    if (Strings.isNullOrEmpty(dbVersion)
+        || !dbVersion.toUpperCase(Locale.ROOT).startsWith("SQLSERVER")) {
+      return false;
+    }
+    String normalizedDomain = stripTrailingDot(domainName);
+    if (Strings.isNullOrEmpty(normalizedDomain)) {
+      return false;
+    }
+    return SQL_SERVER_GLOBAL_PRIMARY_DNS_PATTERN
+        .matcher(normalizedDomain.toLowerCase(Locale.ROOT))
+        .matches();
+  }
+
+  static boolean isGoogleManagedCloudSqlDomain(String domainName) {
+    String normalizedDomain = stripTrailingDot(domainName);
+    if (Strings.isNullOrEmpty(normalizedDomain)) {
+      return false;
+    }
+    return GOOGLE_MANAGED_CLOUD_SQL_DNS_PATTERN
+        .matcher(normalizedDomain.toLowerCase(Locale.ROOT))
+        .matches();
+  }
+
+  private void checkSan(
+      String dns, X509Certificate[] chain, boolean allowCnFallback, boolean warnOnCnFallback)
+      throws CertificateException {
     String normalizedDns = stripTrailingDot(dns);
     if (Strings.isNullOrEmpty(normalizedDns)) {
       throw new CertificateException(
@@ -148,12 +285,22 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
     List<String> sans = getSans(chain[0]);
     for (String san : sans) {
       String normalizedSan = stripTrailingDot(san);
-      if (!normalizedSan.isEmpty() && normalizedSan.equalsIgnoreCase(normalizedDns)) {
+      if (!Strings.isNullOrEmpty(normalizedSan) && normalizedSan.equalsIgnoreCase(normalizedDns)) {
         return;
       }
     }
+    if (!allowCnFallback) {
+      throw new CertificateException(
+          "Server certificate does not contain expected name '"
+              + dns
+              + "' for Cloud SQL instance "
+              + instanceMetadata.getInstanceName());
+    }
     try {
       checkCn(chain);
+      if (warnOnCnFallback) {
+        onCnFallback.accept(dns, instanceMetadata.getInstanceName().getConnectionName());
+      }
     } catch (CertificateException e) {
       throw new CertificateException(
           "Server certificate does not contain expected name '"
