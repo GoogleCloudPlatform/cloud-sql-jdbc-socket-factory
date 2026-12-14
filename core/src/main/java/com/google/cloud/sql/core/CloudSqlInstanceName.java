@@ -30,9 +30,13 @@ import java.util.regex.Pattern;
 public class CloudSqlInstanceName {
 
   // Unique identifier for each Cloud SQL instance in the format "PROJECT:REGION:INSTANCE"
-  // Some legacy project ids are domain-scoped (e.g. "example.com:PROJECT:REGION:INSTANCE")
+  // Some legacy project ids are domain-scoped (e.g. "example.com:PROJECT:REGION:INSTANCE").
+  // Anchored and restricted to valid identifier characters (no path, query, or fragment
+  // delimiters).
   private static final Pattern CONNECTION_NAME =
-      Pattern.compile("([^:]+(:[^:]+)?):([^:]+):([^:]+)");
+      Pattern.compile(
+          "^((?:[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)*:)?"
+              + "([a-zA-Z0-9_-]+)):([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+)$");
 
   /**
    * The domain name pattern in accordance with RFC 1035, RFC 1123 and RFC 2181.

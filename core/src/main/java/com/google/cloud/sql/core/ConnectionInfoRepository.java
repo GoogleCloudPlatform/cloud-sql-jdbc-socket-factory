@@ -20,6 +20,7 @@ import com.google.cloud.sql.AuthType;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningScheduledExecutorService;
 import java.security.KeyPair;
+import java.util.List;
 
 /** Internal Use Only: Gets the instance data for the CloudSqlInstance from the API. */
 interface ConnectionInfoRepository {
@@ -38,4 +39,12 @@ interface ConnectionInfoRepository {
       KeyPair keyPair);
 
   String resolveConnectionName(String region, String dnsName);
+
+  /**
+   * Fetches the authoritative DNS names for {@code instanceName} from the Cloud SQL Admin API
+   * without requiring IP addresses, server CA certificates, or ephemeral certificates.
+   */
+  default List<String> getAuthoritativeDnsNames(CloudSqlInstanceName instanceName) {
+    throw new UnsupportedOperationException("getAuthoritativeDnsNames is not implemented");
+  }
 }

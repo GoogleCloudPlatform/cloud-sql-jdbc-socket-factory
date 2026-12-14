@@ -59,6 +59,18 @@ public class DnsJavaResolver implements DnsResolver {
   }
 
   /**
+   * Extracts TXT record strings by concatenating all character-strings within each individual TXT
+   * resource record per RFC 1035 section 3.3.14, sorted alphabetically.
+   */
+  static List<String> extractTxtStrings(Record[] records) {
+    return Arrays.stream(records)
+        .map(r -> (TXTRecord) r)
+        .map(txtRecord -> String.join("", txtRecord.getStrings()))
+        .sorted()
+        .collect(Collectors.toList());
+  }
+
+  /**
    * Returns DNS TXT records for a domain name, sorted alphabetically.
    *
    * @param domainName the domain name to lookup
@@ -68,7 +80,8 @@ public class DnsJavaResolver implements DnsResolver {
   @Override
   public Collection<String> resolveTxt(String domainName) throws NameNotFoundException {
     try {
-      // 1. Create a Lookup object for the TXT record type.
+      // 1. Create a Lookup object for the TXT record type, preserving any caller trailing dot
+      // so absolute FQDNs skip search paths while relative names may use configured search paths.
       Lookup lookup = new Lookup(domainName, Type.TXT);
 
       // 2. Set the custom resolver if one was provided in the constructor.
@@ -92,18 +105,13 @@ public class DnsJavaResolver implements DnsResolver {
             "DNS lookup failed for " + domainName + ": " + lookup.getErrorString());
       }
 
-      // 5. Process the records, sort them, and return.
+      // 5. Process the records, concatenating chunks per TXT RR per RFC 1035, sort, and return.
       Record[] records = lookup.getAnswers();
       if (records == null || records.length == 0) {
         throw new NameNotFoundException("DNS record type TXT not found for " + domainName);
       }
 
-      // A single TXT record can contain multiple strings, so we use flatMap.
-      return Arrays.stream(records)
-          .map(r -> (TXTRecord) r)
-          .flatMap(txtRecord -> txtRecord.getStrings().stream())
-          .sorted() // sort multiple records alphabetically
-          .collect(Collectors.toList());
+      return extractTxtStrings(records);
 
     } catch (TextParseException e) {
       // This happens if the domainName is not a valid format.

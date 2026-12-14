@@ -18,6 +18,8 @@ package com.google.cloud.sql.core;
 
 import com.google.cloud.sql.IpType;
 import java.security.cert.Certificate;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -29,6 +31,7 @@ class InstanceMetadata {
   private final List<Certificate> instanceCaCertificates;
   private final boolean casManagedCertificate;
   private final String dnsName;
+  private final List<String> dnsNames;
   private final boolean pscEnabled;
   private final List<String> mdxProtocolSupport;
   private final String databaseVersion;
@@ -61,11 +64,39 @@ class InstanceMetadata {
       boolean pscEnabled,
       List<String> mdxProtocolSupport,
       String databaseVersion) {
+    this(
+        instanceName,
+        ipAddrs,
+        instanceCaCertificates,
+        casManagedCertificate,
+        dnsName,
+        dnsName != null && !dnsName.isEmpty()
+            ? Collections.singletonList(dnsName)
+            : Collections.emptyList(),
+        pscEnabled,
+        mdxProtocolSupport,
+        databaseVersion);
+  }
+
+  InstanceMetadata(
+      CloudSqlInstanceName instanceName,
+      Map<IpType, List<String>> ipAddrs,
+      List<Certificate> instanceCaCertificates,
+      boolean casManagedCertificate,
+      String dnsName,
+      List<String> dnsNames,
+      boolean pscEnabled,
+      List<String> mdxProtocolSupport,
+      String databaseVersion) {
     this.instanceName = instanceName;
     this.ipAddrs = ipAddrs;
     this.instanceCaCertificates = instanceCaCertificates;
     this.casManagedCertificate = casManagedCertificate;
     this.dnsName = dnsName;
+    this.dnsNames =
+        dnsNames == null
+            ? Collections.emptyList()
+            : Collections.unmodifiableList(new ArrayList<>(dnsNames));
     this.pscEnabled = pscEnabled;
     this.mdxProtocolSupport = mdxProtocolSupport;
     this.databaseVersion = databaseVersion;
@@ -85,6 +116,10 @@ class InstanceMetadata {
 
   public String getDnsName() {
     return dnsName;
+  }
+
+  public List<String> getDnsNames() {
+    return dnsNames;
   }
 
   public boolean isPscEnabled() {

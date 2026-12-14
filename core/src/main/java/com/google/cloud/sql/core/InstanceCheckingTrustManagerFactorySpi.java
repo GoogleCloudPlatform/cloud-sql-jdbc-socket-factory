@@ -19,6 +19,7 @@ package com.google.cloud.sql.core;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
+import java.util.function.BiConsumer;
 import javax.net.ssl.ManagerFactoryParameters;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
@@ -33,14 +34,17 @@ class InstanceCheckingTrustManagerFactorySpi extends TrustManagerFactorySpi {
   private final TrustManagerFactory delegate;
   private final InstanceMetadata instanceMetadata;
   private final boolean conscryptWorkaround;
+  private final BiConsumer<String, String> onCnFallback;
 
   InstanceCheckingTrustManagerFactorySpi(
       InstanceMetadata instanceMetadata,
       TrustManagerFactory delegate,
-      boolean conscryptWorkaround) {
+      boolean conscryptWorkaround,
+      BiConsumer<String, String> onCnFallback) {
     this.instanceMetadata = instanceMetadata;
     this.delegate = delegate;
     this.conscryptWorkaround = conscryptWorkaround;
+    this.onCnFallback = onCnFallback;
   }
 
   @Override
@@ -69,7 +73,7 @@ class InstanceCheckingTrustManagerFactorySpi extends TrustManagerFactorySpi {
           tm = new ConscryptWorkaroundDelegatingTrustManger(tm);
         }
 
-        delegates[i] = new InstanceCheckingTrustManger(instanceMetadata, tm);
+        delegates[i] = new InstanceCheckingTrustManger(instanceMetadata, tm, onCnFallback);
       } else {
         delegates[i] = tms[i];
       }

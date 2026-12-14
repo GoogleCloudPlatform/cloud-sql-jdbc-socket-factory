@@ -19,11 +19,18 @@ package com.google.cloud.sql.core;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import javax.naming.NameNotFoundException;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.xbill.DNS.DClass;
+import org.xbill.DNS.Name;
+import org.xbill.DNS.Record;
+import org.xbill.DNS.TXTRecord;
+import org.xbill.DNS.TextParseException;
 
 @RunWith(JUnit4.class)
 public class DnsJavaResolverTest {
@@ -65,6 +72,34 @@ public class DnsJavaResolverTest {
         assertThrows(
             IllegalArgumentException.class, () -> new DnsJavaResolver("not-a-real-dns-server", 53));
     assertThat(ex).hasMessageThat().contains("Unknown DNS server host");
+  }
+
+  @Test
+  public void testDnsNameTrailingDot_honorsAbsoluteVsRelative() throws TextParseException {
+    // dnsjava's new Lookup(domainName, type) parses domainName via Name.fromString(domainName):
+    // a trailing dot produces an absolute Name (skips searchPath), while no trailing dot produces
+    // a relative Name (allows configured search domains).
+    Name withoutDot = Name.fromString("write.cluster.global.sql-psc.goog");
+    assertThat(withoutDot.isAbsolute()).isFalse();
+
+    Name withDot = Name.fromString("db.example.com.");
+    assertThat(withDot.isAbsolute()).isTrue();
+    assertThat(withDot.toString()).isEqualTo("db.example.com.");
+  }
+
+  @Test
+  public void testExtractTxtStrings_joinsMultiStringChunksPerRecord() throws TextParseException {
+    Name owner = Name.fromString("db.example.com.");
+    Record[] records =
+        new Record[] {
+          new TXTRecord(
+              owner, DClass.IN, 60, Arrays.asList("my-project:", "my-region:my-instance")),
+          new TXTRecord(owner, DClass.IN, 60, Arrays.asList("v=spf1 ", "include:_spf.google.com")),
+        };
+    List<String> extracted = DnsJavaResolver.extractTxtStrings(records);
+    assertThat(extracted)
+        .containsExactly("my-project:my-region:my-instance", "v=spf1 include:_spf.google.com")
+        .inOrder();
   }
 
   @Test
