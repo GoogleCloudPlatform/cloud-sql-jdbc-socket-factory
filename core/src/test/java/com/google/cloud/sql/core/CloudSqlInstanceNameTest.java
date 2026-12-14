@@ -62,13 +62,13 @@ public class CloudSqlInstanceNameTest {
   }
 
   @Test
-  public void parseRejectsPathAndFragmentInjection() {
+  public void parseRejectsInvalidCharacters() {
     String[] invalidNames = {
-      "my-project:my-region:victim/restart#",
-      "my-project:my-region:../../other/instances/victim",
-      "my-project/evil:my-region:my-instance",
+      "my-project:my-region:inst/a#b",
+      "my-project:my-region:a/../instance-a",
+      "my-project/sub:my-region:my-instance",
       "..:my-project:my-region:my-instance",
-      "my-project:my-region:my-instance?foo=bar",
+      "my-project:my-region:inst/a#b?c=d",
       "prefix my-project:my-region:my-instance suffix",
       "google.com:my-project:my-region:my-instance:extra",
     };

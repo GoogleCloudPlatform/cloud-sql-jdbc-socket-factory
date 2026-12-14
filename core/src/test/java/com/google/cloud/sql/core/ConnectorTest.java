@@ -279,7 +279,7 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
   public void connect_SqlDataWithUnauthorizedDomain_rejectsBeforeOpeningStream()
       throws IOException {
     FakeSqlDataService sqlDataService = new FakeSqlDataService();
-    String domain = "write.victim.global.sql-psc.goog";
+    String domain = "write.cluster-b.global.sql-psc.goog";
     AtomicInteger connectSettingsCalls = new AtomicInteger();
 
     HttpTransport transport =
@@ -287,7 +287,7 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
             connectSettingsCalls,
             Collections.singletonList(
                 new DnsNameMapping()
-                    .setName("rogue.12345.myRegion.sql-psc.goog.")
+                    .setName("instance-a.12345.myRegion.sql-psc.goog.")
                     .setConnectionType("PRIVATE_SERVICE_CONNECT")
                     .setDnsScope("INSTANCE")),
             null,
@@ -313,10 +313,10 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
   }
 
   @Test
-  public void connect_SqlDataWithSpoofedGoogleCustomSan_rejectsBeforeOpeningStream()
+  public void connect_SqlDataWithGoogleManagedCustomSan_rejectsBeforeOpeningStream()
       throws IOException {
     FakeSqlDataService sqlDataService = new FakeSqlDataService();
-    String domain = "write.victim.global.sql-psc.goog";
+    String domain = "write.cluster-b.global.sql-psc.goog";
     AtomicInteger connectSettingsCalls = new AtomicInteger();
 
     HttpTransport transport =
@@ -324,7 +324,7 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
             connectSettingsCalls,
             Collections.singletonList(
                 new DnsNameMapping()
-                    .setName("rogue.12345.myRegion.sql-psc.goog.")
+                    .setName("instance-a.12345.myRegion.sql-psc.goog.")
                     .setConnectionType("PRIVATE_SERVICE_CONNECT")
                     .setDnsScope("INSTANCE")),
             Collections.singletonList(domain),
@@ -1042,7 +1042,7 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
                 null,
                 Collections.singletonList(
                     new DnsNameMapping()
-                        .setName("victim.my-region.sql.goog")
+                        .setName("instance-a.my-region.sql.goog")
                         .setConnectionType("PUBLIC")
                         .setDnsScope("INSTANCE")),
                 Collections.singletonList("custom-san.example.com")));
@@ -1067,21 +1067,20 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
 
   @Test
   public void create_rejectsGoogleManagedDomainInCustomSubjectAlternativeNames() throws Exception {
-    String spoofedWriteEndpoint = "cluster1.victimproj.global.sql-psc.goog";
-    X509Certificate[] spoofedCertChain =
-        TestKeys.createServerCertificate(null, spoofedWriteEndpoint, true);
-    FakeSslServer attackerServer =
-        new FakeSslServer(TestKeys.getServerKeyPair().getPrivate(), spoofedCertChain);
+    String googleManagedEndpoint = "cluster1.project-b.global.sql-psc.goog";
+    X509Certificate[] serverCertChain =
+        TestKeys.createServerCertificate(null, googleManagedEndpoint, true);
+    FakeSslServer sslServer =
+        new FakeSslServer(TestKeys.getServerKeyPair().getPrivate(), serverCertChain);
     ConnectionConfig config =
         new ConnectionConfig.Builder()
-            .withDomainName(spoofedWriteEndpoint)
+            .withDomainName(googleManagedEndpoint)
             .withIpTypes("PRIMARY")
             .build();
 
-    int port = attackerServer.start(PUBLIC_IP);
+    int port = sslServer.start(PUBLIC_IP);
 
-    // Attacker BYOCA instance puts the victim's Google-managed write endpoint into
-    // customSubjectAlternativeNames, which must be ignored by the connector.
+    // Ignore Google-managed Cloud SQL domains listed in customSubjectAlternativeNames.
     ConnectionInfoRepositoryFactory factory =
         new StubConnectionInfoRepositoryFactory(
             fakeSuccessHttpTransport(
@@ -1093,12 +1092,12 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
                 null,
                 Collections.singletonList(
                     new DnsNameMapping()
-                        .setName("attacker.attackerproj.my-region.sql-psc.goog")
+                        .setName("instance-a.project-a.my-region.sql-psc.goog")
                         .setConnectionType("PRIVATE_SERVICE_CONNECT")
                         .setDnsScope("INSTANCE")),
-                Collections.singletonList(spoofedWriteEndpoint)));
+                Collections.singletonList(googleManagedEndpoint)));
     DnsResolver dnsResolver =
-        new MockDnsResolver(spoofedWriteEndpoint, "myProject:myRegion:myInstance");
+        new MockDnsResolver(googleManagedEndpoint, "myProject:myRegion:myInstance");
     Connector c =
         new Connector(
             config.getConnectorConfig(),
@@ -1118,23 +1117,21 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
   }
 
   @Test
-  public void create_rejectsUnverifiedDomainNameUnderSharedCasCa() throws Exception {
-    // Attacker server shares the same CAS CA chain and legitimately holds a server cert for
-    // attacker.example.com (with empty CN, as issued by Cloud SQL CAS).
-    X509Certificate[] attackerCertChain =
-        TestKeys.createServerCertificate(null, "attacker.example.com", true);
-    FakeSslServer attackerServer =
-        new FakeSslServer(TestKeys.getServerKeyPair().getPrivate(), attackerCertChain);
+  public void create_rejectsUnlistedDomainNameUnderCasCa() throws Exception {
+    // Server uses the same CAS CA chain with a certificate for other.example.com and no CN.
+    X509Certificate[] otherCertChain =
+        TestKeys.createServerCertificate(null, "other.example.com", true);
+    FakeSslServer sslServer =
+        new FakeSslServer(TestKeys.getServerKeyPair().getPrivate(), otherCertChain);
     ConnectionConfig config =
         new ConnectionConfig.Builder()
-            .withDomainName("attacker.example.com")
+            .withDomainName("other.example.com")
             .withIpTypes("PRIMARY")
             .build();
 
-    int port = attackerServer.start(PUBLIC_IP);
+    int port = sslServer.start(PUBLIC_IP);
 
-    // Admin API metadata is for victim (myProject:myRegion:myInstance), whose authoritative
-    // DNS names do NOT include attacker.example.com.
+    // Admin API metadata for myProject:myRegion:myInstance does not include other.example.com.
     ConnectionInfoRepositoryFactory factory =
         new StubConnectionInfoRepositoryFactory(
             fakeSuccessHttpTransport(
@@ -1146,12 +1143,12 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
                 null,
                 Collections.singletonList(
                     new DnsNameMapping()
-                        .setName("victim.my-region.sql.goog")
+                        .setName("instance-a.my-region.sql.goog")
                         .setConnectionType("PUBLIC")
                         .setDnsScope("INSTANCE")),
                 null));
     DnsResolver dnsResolver =
-        new MockDnsResolver("attacker.example.com", "myProject:myRegion:myInstance");
+        new MockDnsResolver("other.example.com", "myProject:myRegion:myInstance");
     Connector c =
         new Connector(
             config.getConnectorConfig(),

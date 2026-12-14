@@ -31,8 +31,8 @@ public class CloudSqlInstanceName {
 
   // Unique identifier for each Cloud SQL instance in the format "PROJECT:REGION:INSTANCE"
   // Some legacy project ids are domain-scoped (e.g. "example.com:PROJECT:REGION:INSTANCE").
-  // Anchored and restricted to valid identifier characters to prevent URL path/query/fragment
-  // injection when instance names are parsed from untrusted DNS TXT records.
+  // Anchored and restricted to valid identifier characters (no path, query, or fragment
+  // delimiters).
   private static final Pattern CONNECTION_NAME =
       Pattern.compile(
           "^((?:[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)*:)?"

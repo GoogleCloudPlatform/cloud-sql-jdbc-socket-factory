@@ -115,8 +115,8 @@ class DnsInstanceConnectionNameResolver implements InstanceConnectionNameResolve
             String.format("[%s] CNAME target is not a valid domain name", current));
       }
 
-      // Check CNAME before TXT so a forged TXT record at a CNAME owner name cannot preempt
-      // CNAME -> ResolveConnectSettings resolution.
+      // Check CNAME before TXT so a CNAME record takes precedence over any TXT record at the same
+      // owner name.
       String cname = null;
       try {
         cname = this.dnsResolver.resolveCname(current);
@@ -158,8 +158,8 @@ class DnsInstanceConnectionNameResolver implements InstanceConnectionNameResolve
       Map<String, CloudSqlInstanceName> validNames = new LinkedHashMap<>();
       for (String target : instanceNames) {
         try {
-          // Always preserve the originally configured domain name so TLS verification
-          // validates the user-configured domain rather than an untrusted CNAME target.
+          // Preserve the originally configured domain name so TLS verification validates the
+          // configured domain rather than an intermediate or final CNAME target.
           CloudSqlInstanceName parsed = new CloudSqlInstanceName(target, name);
           validNames.putIfAbsent(parsed.getConnectionName(), parsed);
         } catch (IllegalArgumentException e) {

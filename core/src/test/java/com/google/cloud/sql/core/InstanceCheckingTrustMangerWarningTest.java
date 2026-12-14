@@ -108,9 +108,9 @@ public class InstanceCheckingTrustMangerWarningTest {
     InstanceCheckingTrustManger tm =
         newTrustManager(
             "myProject:myRegion:myInstance",
-            "victim.us-central1.sql-psa.goog",
-            "victim.us-central1.sql-psa.goog.",
-            Collections.singletonList("victim.us-central1.sql-psa.goog."),
+            "instance-a.us-central1.sql-psa.goog",
+            "instance-a.us-central1.sql-psa.goog.",
+            Collections.singletonList("instance-a.us-central1.sql-psa.goog."),
             false,
             "",
             warnings);
@@ -118,7 +118,7 @@ public class InstanceCheckingTrustMangerWarningTest {
     tm.checkServerTrusted(serverCert, "UNKNOWN");
 
     assertEquals(1, warnings.size());
-    assertTrue(warnings.get(0).contains("victim.us-central1.sql-psa.goog"));
+    assertTrue(warnings.get(0).contains("instance-a.us-central1.sql-psa.goog"));
   }
 
   @Test
@@ -182,7 +182,7 @@ public class InstanceCheckingTrustMangerWarningTest {
     InstanceCheckingTrustManger googTm =
         newTrustManager(
             "myProject:myRegion:myInstance",
-            "write.victim.global.sql-psc.goog",
+            "write.cluster-a.global.sql-psc.goog",
             "inst.myRegion.sql.goog",
             Collections.singletonList("inst.myRegion.sql.goog"),
             false,

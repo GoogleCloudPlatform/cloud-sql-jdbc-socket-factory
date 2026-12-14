@@ -47,16 +47,15 @@ import org.slf4j.LoggerFactory;
  *       certificate if the CA is invalid. This is delegated to the default JSSE TLS provider.
  *   <li>If the connector was configured with a domain name (or resolved one via DNS), verify that
  *       the domain name appears in the target instance's authoritative Admin API metadata ({@code
- *       dnsNames}, legacy {@code dnsName}, or {@code customSubjectAlternativeNames}). Under shared
- *       CAS CA pools, unverified domain names must not be accepted via SAN matching: reject
- *       immediately for CAS-managed certificates, or fall back strictly to Subject.CN matching for
- *       legacy per-instance internal CA certificates.
+ *       dnsNames}, legacy {@code dnsName}, or {@code customSubjectAlternativeNames}). Unlisted
+ *       domain names are rejected for CAS-managed certificates and Google-managed Cloud SQL
+ *       domains, and fall back to Subject.CN matching for legacy internal-CA certificates.
  *   <li>Check that the server cert contains a SubjectAlternativeName matching the authorized domain
  *       name in the connector configuration OR the DNS name from the instance metadata.
  *   <li>For legacy internal-CA certificates, if the SubjectAlternativeName does not match, and if
  *       the server cert Subject.CN field is not empty, check that the Subject.CN field contains the
- *       instance name. Reject the certificate if both the SAN check and CN checks fail.
- *       CAS-managed certificates never fall back to Subject.CN matching.
+ *       instance name. Reject the certificate if both the SAN check and CN checks fail. CAS-managed
+ *       certificates never fall back to Subject.CN matching.
  * </ol>
  *
  * <p>To summarize the deviations from standard TLS hostname verification:
@@ -186,9 +185,7 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
     if (!Strings.isNullOrEmpty(domainName)) {
       // If the connector is configured using a DNS name, verify that it appears in the target
       // instance's authoritative Admin API metadata (dnsNames, legacy dnsName, or non-Google
-      // customSubjectAlternativeNames) before accepting a SAN match. This prevents cross-instance
-      // impersonation under shared CAS CA pools and write-endpoint CNAME DNS poisoning against
-      // legacy internal-CA instances.
+      // customSubjectAlternativeNames) before accepting a SAN match.
       boolean authorized = isAuthorizedDomainName(domainName);
       boolean tempSqlServerException =
           !authorized && isTemporarySqlServerGlobalPrimaryException(domainName);

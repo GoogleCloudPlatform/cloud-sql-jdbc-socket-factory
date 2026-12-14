@@ -442,10 +442,8 @@ class DefaultConnectionInfoRepository implements ConnectionInfoRepository {
 
   /**
    * Collects all authoritative DNS names returned by the Cloud SQL Admin API ConnectSettings
-   * response: dnsNames, legacy dnsName, and non-Google-managed customSubjectAlternativeNames. Any
-   * custom SAN matching a Google-managed Cloud SQL suffix (*.sql*.goog) is ignored as
-   * defense-in-depth against a rogue BYOCA instance spoofing a victim's write endpoint or instance
-   * DNS name.
+   * response: dnsNames, legacy dnsName, and non-Google-managed customSubjectAlternativeNames.
+   * Custom SAN entries matching a Google-managed Cloud SQL suffix (*.sql*.goog) are skipped.
    */
   private static List<String> collectAuthoritativeDnsNames(ConnectSettings instanceMetadata) {
     List<String> dnsNames = new ArrayList<>();

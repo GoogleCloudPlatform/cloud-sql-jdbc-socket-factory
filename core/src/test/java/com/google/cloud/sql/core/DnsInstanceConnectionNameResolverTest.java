@@ -218,8 +218,7 @@ public class DnsInstanceConnectionNameResolverTest {
         new DnsInstanceConnectionNameResolver(fakeDns, new FakeConnectionInfoRepository());
     CloudSqlInstanceName name = resolver.resolve(dnsName);
     assertThat(name.getConnectionName()).isEqualTo("my-project:my-region:my-instance");
-    // Preserves originally configured dnsName so TLS verification always validates the
-    // user-configured domain rather than an untrusted CNAME target.
+    // Preserves originally configured dnsName rather than the final CNAME target.
     assertThat(name.getDomainName()).isEqualTo(dnsName);
   }
 
@@ -275,7 +274,7 @@ public class DnsInstanceConnectionNameResolverTest {
     FakeDnsResolver fakeDns = new FakeDnsResolver();
     fakeDns.putTxts(
         "ambiguous.example.com",
-        Arrays.asList("aaa-attacker:us-central1:rogue", "my-project:us-central1:victim"));
+        Arrays.asList("project-a:us-central1:instance-a", "project-b:us-central1:instance-b"));
 
     DnsInstanceConnectionNameResolver resolver =
         new DnsInstanceConnectionNameResolver(fakeDns, new FakeConnectionInfoRepository());
@@ -303,22 +302,22 @@ public class DnsInstanceConnectionNameResolverTest {
   }
 
   @Test
-  public void testResolve_prefersCnameOverForgedTxt() {
+  public void testResolve_prefersCnameOverTxt() {
     String dnsName = "db.example.com";
     String cnameTarget = "0123456789ab.fedcba9876543.europe-north2.sql-psc.goog";
-    String realConnectionName = "victim-project:europe-north2:victim-instance";
+    String expectedConnectionName = "project-a:europe-north2:instance-a";
 
     FakeConnectionInfoRepository fakeRepo = new FakeConnectionInfoRepository();
-    fakeRepo.putResolution("europe-north2", cnameTarget + ".", realConnectionName);
+    fakeRepo.putResolution("europe-north2", cnameTarget + ".", expectedConnectionName);
 
     FakeDnsResolver fakeDns = new FakeDnsResolver();
     fakeDns.putCname(dnsName, cnameTarget);
-    fakeDns.putTxt(dnsName, "attacker-project:us-central1:rogue-instance");
+    fakeDns.putTxt(dnsName, "project-b:us-central1:instance-b");
 
     DnsInstanceConnectionNameResolver resolver =
         new DnsInstanceConnectionNameResolver(fakeDns, fakeRepo);
     CloudSqlInstanceName name = resolver.resolve(dnsName);
-    assertThat(name.getConnectionName()).isEqualTo(realConnectionName);
+    assertThat(name.getConnectionName()).isEqualTo(expectedConnectionName);
     assertThat(name.getDomainName()).isEqualTo(dnsName);
   }
 

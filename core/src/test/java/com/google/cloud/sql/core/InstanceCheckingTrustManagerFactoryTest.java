@@ -348,35 +348,35 @@ public class InstanceCheckingTrustManagerFactoryTest {
     // Domain-name authorization cases that depend on CAS vs legacy internal CA mode.
     allCases.add(
         new TestCase(
-            "unauthorized domain name with matching san rejected under shared cas (no cn)",
-            "attacker.example.com",
-            "victim.us-central1.sql.goog",
-            Collections.singletonList("victim.us-central1.sql.goog"),
-            "myProject:myRegion:victim",
+            "unauthorized domain name with matching san rejected under cas (no cn)",
+            "other.example.com",
+            "instance-a.us-central1.sql.goog",
+            Collections.singletonList("instance-a.us-central1.sql.goog"),
+            "myProject:myRegion:instance-a",
             null,
-            "attacker.example.com",
+            "other.example.com",
             false,
             true));
     allCases.add(
         new TestCase(
-            "unauthorized domain name with matching san and forged cn rejected under shared cas",
-            "attacker.example.com",
-            "victim.us-central1.sql.goog",
-            Collections.singletonList("victim.us-central1.sql.goog"),
-            "myProject:myRegion:victim",
-            "myProject:victim",
-            "attacker.example.com",
+            "unauthorized domain name with matching san and matching cn rejected under cas",
+            "other.example.com",
+            "instance-a.us-central1.sql.goog",
+            Collections.singletonList("instance-a.us-central1.sql.goog"),
+            "myProject:myRegion:instance-a",
+            "myProject:instance-a",
+            "other.example.com",
             false,
             true));
     allCases.add(
         new TestCase(
-            "unauthorized domain name with empty metadata dnsNames rejected under shared cas",
-            "attacker.example.com",
+            "unauthorized domain name with empty metadata dnsNames rejected under cas",
+            "other.example.com",
             null,
             Collections.emptyList(),
-            "myProject:myRegion:victim",
+            "myProject:myRegion:instance-a",
             null,
-            "attacker.example.com",
+            "other.example.com",
             false,
             true));
     allCases.add(
@@ -394,24 +394,24 @@ public class InstanceCheckingTrustManagerFactoryTest {
         new TestCase(
             "unauthorized domain name under legacy internal ca rejected with mismatched cn despite"
                 + " matching san",
-            "attacker.example.com",
-            "victim.us-central1.sql.goog",
-            Collections.singletonList("victim.us-central1.sql.goog"),
-            "myProject:myRegion:victim",
-            "myProject:attacker",
-            "attacker.example.com",
+            "other.example.com",
+            "instance-a.us-central1.sql.goog",
+            Collections.singletonList("instance-a.us-central1.sql.goog"),
+            "myProject:myRegion:instance-a",
+            "myProject:instance-b",
+            "other.example.com",
             false,
             false));
     allCases.add(
         new TestCase(
             "unauthorized domain name under legacy internal ca rejected with empty cn despite"
                 + " matching san",
-            "attacker.example.com",
-            "victim.us-central1.sql.goog",
-            Collections.singletonList("victim.us-central1.sql.goog"),
-            "myProject:myRegion:victim",
+            "other.example.com",
+            "instance-a.us-central1.sql.goog",
+            Collections.singletonList("instance-a.us-central1.sql.goog"),
+            "myProject:myRegion:instance-a",
             null,
-            "attacker.example.com",
+            "other.example.com",
             false,
             false));
     // TODO: Temporary SQL Server Enterprise Plus globalPrimaryDnsName exception cases.
@@ -531,9 +531,9 @@ public class InstanceCheckingTrustManagerFactoryTest {
         new TestCase(
             "sqlserver custom domain not in metadata still rejected under cas",
             "db.example-customer.com",
-            "victim.us-central1.sql.goog",
-            Collections.singletonList("victim.us-central1.sql.goog"),
-            "myProject:myRegion:victim",
+            "instance-a.us-central1.sql.goog",
+            Collections.singletonList("instance-a.us-central1.sql.goog"),
+            "myProject:myRegion:instance-a",
             null,
             "db.example-customer.com",
             false,
@@ -565,13 +565,13 @@ public class InstanceCheckingTrustManagerFactoryTest {
             "MYSQL_8_0"));
     allCases.add(
         new TestCase(
-            "sqlserver subdomain spoof of globalPrimaryDnsName rejected under cas",
-            "evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            "sqlserver extra-label prefix on globalPrimaryDnsName rejected under cas",
+            "sub.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
             "abc123.3dsahufqb8jg4.us-central1.sql-psa.goog",
             Collections.singletonList("abc123.3dsahufqb8jg4.us-central1.sql-psa.goog"),
             "myProject:myRegion:myInstance",
             null,
-            "evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            "sub.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
             false,
             true,
             "SQLSERVER_2022_ENTERPRISE"));
@@ -579,33 +579,33 @@ public class InstanceCheckingTrustManagerFactoryTest {
         new TestCase(
             "unauthorized google-managed write endpoint rejected under legacy internal ca despite"
                 + " matching cn",
-            "cluster1.victimproj.global.sql-psc.goog",
-            "attacker.attackerproj.us-central1.sql-psc.goog",
-            Collections.singletonList("attacker.attackerproj.us-central1.sql-psc.goog"),
+            "cluster1.project-a.global.sql-psc.goog",
+            "instance-b.project-b.us-central1.sql-psc.goog",
+            Collections.singletonList("instance-b.project-b.us-central1.sql-psc.goog"),
             "myProject:myRegion:myInstance",
             "myProject:myInstance",
-            "attacker.attackerproj.us-central1.sql-psc.goog",
+            "instance-b.project-b.us-central1.sql-psc.goog",
             false,
             false));
     allCases.add(
         new TestCase(
             "unauthorized google-managed regional dns name rejected under legacy internal ca"
                 + " despite matching cn",
-            "victim.victimproj.us-central1.sql-psa.goog",
-            "attacker.attackerproj.us-central1.sql-psa.goog",
-            Collections.singletonList("attacker.attackerproj.us-central1.sql-psa.goog"),
+            "instance-a.project-a.us-central1.sql-psa.goog",
+            "instance-b.project-b.us-central1.sql-psa.goog",
+            Collections.singletonList("instance-b.project-b.us-central1.sql-psa.goog"),
             "myProject:myRegion:myInstance",
             "myProject:myInstance",
-            "attacker.attackerproj.us-central1.sql-psa.goog",
+            "instance-b.project-b.us-central1.sql-psa.goog",
             false,
             false));
     allCases.add(
         new TestCase(
             "authorized google-managed dns name under legacy internal ca still falls back to"
                 + " matching cn when cert lacks san",
-            "victim.victimproj.us-central1.sql-psa.goog",
-            "victim.victimproj.us-central1.sql-psa.goog.",
-            Collections.singletonList("victim.victimproj.us-central1.sql-psa.goog."),
+            "instance-a.project-a.us-central1.sql-psa.goog",
+            "instance-a.project-a.us-central1.sql-psa.goog.",
+            Collections.singletonList("instance-a.project-a.us-central1.sql-psa.goog."),
             "myProject:myRegion:myInstance",
             "myProject:myInstance",
             "uid.myRegion.sql.goog",
@@ -620,7 +620,7 @@ public class InstanceCheckingTrustManagerFactoryTest {
             Collections.emptyList(),
             "myProject:myRegion:myInstance",
             "myProject:myInstance",
-            "attacker.us-central1.sql.goog",
+            "instance-b.us-central1.sql.goog",
             false,
             false,
             "SQLSERVER_2022_ENTERPRISE"));
