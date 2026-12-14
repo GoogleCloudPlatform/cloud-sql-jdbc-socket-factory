@@ -44,6 +44,7 @@ import com.google.cloud.sql.IpType;
 import com.google.cloud.sql.v1beta4.StreamSqlDataRequest;
 import com.google.cloud.sql.v1beta4.StreamSqlDataResponse;
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningScheduledExecutorService;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -63,6 +64,7 @@ import java.net.SocketException;
 import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyPair;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.SecureRandom;
@@ -495,6 +497,190 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
     try (Socket socket = connector.connect(config, TEST_MAX_REFRESH_MS)) {
       IOException ex = assertThrows(IOException.class, () -> readLine(socket));
       assertThat(ex.getCause()).isInstanceOf(StatusRuntimeException.class);
+    }
+  }
+
+  @Test
+  public void connect_SqlDataSkipsDomainCheckDuringCooldown() throws IOException {
+    FakeSqlDataService sqlDataService =
+        new FakeSqlDataService() {
+          @Override
+          public StreamObserver<StreamSqlDataRequest> streamSqlData(
+              StreamObserver<StreamSqlDataResponse> responseObserver) {
+            return new StreamObserver<StreamSqlDataRequest>() {
+              @Override
+              public void onNext(StreamSqlDataRequest request) {
+                if (request.hasStartSession()) {
+                  responseObserver.onError(
+                      Status.RESOURCE_EXHAUSTED
+                          .withDescription("resource busy")
+                          .asRuntimeException());
+                }
+              }
+
+              @Override
+              public void onError(Throwable t) {}
+
+              @Override
+              public void onCompleted() {}
+            };
+          }
+        };
+
+    String domain = "write.cluster-a.global.sql-psc.goog";
+    AtomicInteger connectSettingsCalls = new AtomicInteger();
+    HttpTransport transport =
+        fakeConnectSettingsTransport(
+            connectSettingsCalls, Collections.emptyList(), null, "GOOGLE_MANAGED_CAS_CA");
+    ConnectorConfig connectorConfig =
+        new ConnectorConfig.Builder()
+            .withResourceExhaustedCooldownPeriod(Duration.ofSeconds(30))
+            .build();
+    ConnectionConfig icnConfig =
+        new ConnectionConfig.Builder()
+            .withCloudSqlInstance("myProject:myRegion:myInstance")
+            .withIpTypes("SQL_DATA")
+            .withConnectorConfig(connectorConfig)
+            .build();
+    ConnectionConfig domainConfig =
+        new ConnectionConfig.Builder()
+            .withDomainName(domain)
+            .withIpTypes("SQL_DATA")
+            .withConnectorConfig(connectorConfig)
+            .build();
+
+    Connector connector =
+        newConnectorWithSqlDataAndTransport(
+            connectorConfig, domain, "myProject:myRegion:myInstance", sqlDataService, transport);
+    try {
+      try (Socket socket = connector.connect(icnConfig, TEST_MAX_REFRESH_MS)) {
+        IOException ex = assertThrows(IOException.class, () -> readLine(socket));
+        assertThat(ex.getCause()).isInstanceOf(StatusRuntimeException.class);
+        assertThat(((StatusRuntimeException) ex.getCause()).getStatus().getCode())
+            .isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+      }
+      assertThat(connectSettingsCalls.get()).isEqualTo(0);
+
+      ResourceExhaustedException reEx =
+          assertThrows(
+              ResourceExhaustedException.class,
+              () -> connector.connect(domainConfig, TEST_MAX_REFRESH_MS));
+      assertThat(reEx).hasMessageThat().contains("cooldown active");
+      assertThat(connectSettingsCalls.get()).isEqualTo(0);
+    } finally {
+      connector.close();
+    }
+  }
+
+  @Test
+  public void connect_SqlDataSkipsDomainCheckAfterFallback()
+      throws IOException, InterruptedException {
+    FakeSqlDataService sqlDataService = new FakeSqlDataService();
+    sqlDataService.failHandshake = true;
+
+    FakeSslServer sslServer = new FakeSslServer();
+    int fallbackPort = sslServer.start(PRIVATE_IP);
+
+    String domain = "db.example.com";
+    String instanceName = "myProject:myRegion:myInstance";
+    ConnectionConfig icnConfig =
+        new ConnectionConfig.Builder()
+            .withCloudSqlInstance(instanceName)
+            .withIpTypes("SQL_DATA")
+            .build();
+    ConnectionConfig domainConfig =
+        new ConnectionConfig.Builder().withDomainName(domain).withIpTypes("SQL_DATA").build();
+
+    String serverName = InProcessServerBuilder.generateName();
+    grpcCleanup.register(
+        InProcessServerBuilder.forName(serverName)
+            .directExecutor()
+            .addService(sqlDataService)
+            .build()
+            .start());
+    io.grpc.ManagedChannel channel =
+        grpcCleanup.register(InProcessChannelBuilder.forName(serverName).directExecutor().build());
+
+    CredentialFactory credentialFactory =
+        stubCredentialFactoryProvider.getInstanceCredentialFactory(icnConfig.getConnectorConfig());
+    SqlDataClient sqlDataClient =
+        new SqlDataClient(icnConfig.getConnectorConfig(), credentialFactory, "test-agent", channel);
+    ConnectionInfoRepository delegate =
+        new StubConnectionInfoRepositoryFactory(
+                fakeSuccessHttpTransport(
+                    TestKeys.getServerCertPem(),
+                    Duration.ofSeconds(0),
+                    null,
+                    false,
+                    false,
+                    domain,
+                    null))
+            .create(credentialFactory.create(), icnConfig.getConnectorConfig());
+    AtomicInteger authoritativeDnsCalls = new AtomicInteger();
+    ConnectionInfoRepository countingRepo =
+        new ConnectionInfoRepository() {
+          @Override
+          public ListenableFuture<ConnectionInfo> getConnectionInfo(
+              CloudSqlInstanceName name,
+              AccessTokenSupplier accessTokenSupplier,
+              AuthType authType,
+              ListeningScheduledExecutorService executor,
+              ListenableFuture<KeyPair> keyPair) {
+            return delegate.getConnectionInfo(
+                name, accessTokenSupplier, authType, executor, keyPair);
+          }
+
+          @Override
+          public ConnectionInfo getConnectionInfoSync(
+              CloudSqlInstanceName name,
+              AccessTokenSupplier accessTokenSupplier,
+              AuthType authType,
+              KeyPair keyPair) {
+            return delegate.getConnectionInfoSync(name, accessTokenSupplier, authType, keyPair);
+          }
+
+          @Override
+          public String resolveConnectionName(String region, String dnsName) {
+            return delegate.resolveConnectionName(region, dnsName);
+          }
+
+          @Override
+          public List<String> getAuthoritativeDnsNames(CloudSqlInstanceName name) {
+            authoritativeDnsCalls.incrementAndGet();
+            return delegate.getAuthoritativeDnsNames(name);
+          }
+        };
+
+    Connector connector =
+        new Connector(
+            icnConfig.getConnectorConfig(),
+            new StubConnectionInfoRepositoryFactory(countingRepo),
+            credentialFactory,
+            defaultExecutor,
+            clientKeyPair,
+            10,
+            TEST_MAX_REFRESH_MS,
+            fallbackPort,
+            null,
+            new MockDnsResolver(domain, instanceName),
+            new ProtocolHandler("test"),
+            sqlDataClient);
+    try {
+      try (Socket socket = connector.connect(icnConfig, TEST_MAX_REFRESH_MS)) {
+        assertThat(readLine(socket)).isEqualTo(SERVER_MESSAGE);
+      }
+      assertThat(sqlDataService.requests).hasSize(1);
+      sqlDataService.requests.clear();
+      assertThat(authoritativeDnsCalls.get()).isEqualTo(0);
+
+      try (Socket socket2 = connector.connect(domainConfig, TEST_MAX_REFRESH_MS)) {
+        assertThat(readLine(socket2)).isEqualTo(SERVER_MESSAGE);
+      }
+      assertThat(sqlDataService.requests).isEmpty();
+      assertThat(authoritativeDnsCalls.get()).isEqualTo(0);
+    } finally {
+      connector.close();
+      sslServer.stop();
     }
   }
 

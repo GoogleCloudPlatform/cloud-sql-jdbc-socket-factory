@@ -187,9 +187,6 @@ class Connector {
 
     if (!resolvedConfig.getIpTypes().isEmpty()
         && resolvedConfig.getIpTypes().get(0) == IpType.SQL_DATA) {
-      if (!Strings.isNullOrEmpty(resolvedConfig.getDomainName())) {
-        verifySqlDataDomainName(instanceName, resolvedConfig.getDomainName());
-      }
       SqlDataConnState state =
           sqlDataConnState.computeIfAbsent(
               instanceName.getConnectionName(),
@@ -205,6 +202,10 @@ class Connector {
               String.format(
                   "[%s] Resource exhausted: cooldown active", instanceName.getConnectionName()),
               state.getLastErr());
+        }
+
+        if (!Strings.isNullOrEmpty(resolvedConfig.getDomainName())) {
+          verifySqlDataDomainName(instanceName, resolvedConfig.getDomainName());
         }
 
         logger.debug(
