@@ -19,6 +19,16 @@ package com.google.cloud.sql.core;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import com.google.api.client.http.HttpStatusCodes;
+import com.google.api.client.http.HttpTransport;
+import com.google.api.client.http.LowLevelHttpRequest;
+import com.google.api.client.http.LowLevelHttpResponse;
+import com.google.api.client.json.Json;
+import com.google.api.client.json.gson.GsonFactory;
+import com.google.api.client.testing.http.MockHttpTransport;
+import com.google.api.client.testing.http.MockLowLevelHttpRequest;
+import com.google.api.client.testing.http.MockLowLevelHttpResponse;
+import com.google.api.services.sqladmin.model.ConnectSettings;
 import com.google.api.services.sqladmin.model.DnsNameMapping;
 import com.google.cloud.sql.AuthType;
 import com.google.cloud.sql.ConnectorConfig;
@@ -508,5 +518,55 @@ public class DefaultConnectionInfoRepositoryTest {
         .containsExactly("dns2.sql-psc.goog", "dns1.sql.goog")
         .inOrder();
     assertThat(ipAddrs.size()).isEqualTo(1);
+  }
+
+  @Test
+  public void testGetAuthoritativeDnsNames_rethrowsTerminalExceptionDirectly() {
+    ConnectionInfoRepository wrongRegionRepo =
+        newRepoWithConnectSettings("other-region", "SECOND_GEN");
+    TerminalException regionEx =
+        assertThrows(
+            TerminalException.class,
+            () ->
+                wrongRegionRepo.getAuthoritativeDnsNames(
+                    new CloudSqlInstanceName(INSTANCE_CONNECTION_NAME)));
+    assertThat(regionEx)
+        .hasMessageThat()
+        .contains("The region specified for the Cloud SQL instance is incorrect");
+    assertThat(regionEx.getCause()).isNull();
+
+    ConnectionInfoRepository firstGenRepo = newRepoWithConnectSettings("r", "FIRST_GEN");
+    TerminalException backendEx =
+        assertThrows(
+            TerminalException.class,
+            () ->
+                firstGenRepo.getAuthoritativeDnsNames(
+                    new CloudSqlInstanceName(INSTANCE_CONNECTION_NAME)));
+    assertThat(backendEx).hasMessageThat().contains("not a Second Generation instance");
+    assertThat(backendEx.getCause()).isNull();
+  }
+
+  private static ConnectionInfoRepository newRepoWithConnectSettings(
+      String region, String backendType) {
+    HttpTransport transport =
+        new MockHttpTransport() {
+          @Override
+          public LowLevelHttpRequest buildRequest(String method, String url) {
+            return new MockLowLevelHttpRequest() {
+              @Override
+              public LowLevelHttpResponse execute() throws IOException {
+                ConnectSettings settings =
+                    new ConnectSettings().setRegion(region).setBackendType(backendType);
+                settings.setFactory(GsonFactory.getDefaultInstance());
+                return new MockLowLevelHttpResponse()
+                    .setContent(settings.toPrettyString())
+                    .setContentType(Json.MEDIA_TYPE)
+                    .setStatusCode(HttpStatusCodes.STATUS_CODE_OK);
+              }
+            };
+          }
+        };
+    return new StubConnectionInfoRepositoryFactory(transport)
+        .create(new StubCredentialFactory().create(), new ConnectorConfig.Builder().build());
   }
 }

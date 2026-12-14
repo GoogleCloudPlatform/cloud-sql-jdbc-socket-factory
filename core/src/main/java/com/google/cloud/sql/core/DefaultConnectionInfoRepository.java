@@ -730,6 +730,8 @@ class DefaultConnectionInfoRepository implements ConnectionInfoRepository {
       }
 
       return collectAuthoritativeDnsNames(instanceMetadata);
+    } catch (TerminalException ex) {
+      throw ex;
     } catch (Exception ex) {
       throw addExceptionContext(
           ex,
