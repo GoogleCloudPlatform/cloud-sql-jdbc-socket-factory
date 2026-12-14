@@ -1112,7 +1112,9 @@ public class ConnectorTest extends CloudSqlCoreTestingBase {
             dnsResolver,
             new ProtocolHandler("test"));
 
-    assertThrows(IOException.class, () -> c.connect(config, TEST_MAX_REFRESH_MS));
+    SSLHandshakeException ex =
+        assertThrows(SSLHandshakeException.class, () -> c.connect(config, TEST_MAX_REFRESH_MS));
+    assertThat(ex).hasMessageThat().contains("not in authorized DNS names");
   }
 
   @Test
