@@ -348,4 +348,50 @@ public class DnsInstanceConnectionNameResolverTest {
         .inOrder();
     assertThat(fqdnDns.txtQueries).containsExactly("target.example.com.");
   }
+
+  @Test
+  public void testResolve_lowercasesMixedCaseCnameTargets() {
+    String dnsName = "db.example.com";
+    String expectedIcn = "my-project:my-region:my-instance";
+
+    // Trailing-dot TXT host.
+    FakeDnsResolver txtFqdnDns = new FakeDnsResolver();
+    txtFqdnDns.putCname(dnsName, "Target-I.Example.COM.");
+    txtFqdnDns.putTxt("target-i.example.com.", expectedIcn);
+    DnsInstanceConnectionNameResolver txtFqdnResolver =
+        new DnsInstanceConnectionNameResolver(txtFqdnDns, new FakeConnectionInfoRepository());
+    CloudSqlInstanceName txtFqdnResult = txtFqdnResolver.resolve(dnsName);
+    assertThat(txtFqdnResult.getConnectionName()).isEqualTo(expectedIcn);
+    assertThat(txtFqdnResult.getDomainName()).isEqualTo(dnsName);
+    assertThat(txtFqdnDns.txtQueries).containsExactly("target-i.example.com.");
+
+    // Non-trailing-dot TXT host.
+    FakeDnsResolver txtRelDns = new FakeDnsResolver();
+    txtRelDns.putCname(dnsName, "Target-I.Example.COM");
+    txtRelDns.putTxt("target-i.example.com", expectedIcn);
+    DnsInstanceConnectionNameResolver txtRelResolver =
+        new DnsInstanceConnectionNameResolver(txtRelDns, new FakeConnectionInfoRepository());
+    CloudSqlInstanceName txtRelResult = txtRelResolver.resolve(dnsName);
+    assertThat(txtRelResult.getConnectionName()).isEqualTo(expectedIcn);
+    assertThat(txtRelResult.getDomainName()).isEqualTo(dnsName);
+    assertThat(txtRelDns.txtQueries).containsExactly("target-i.example.com");
+
+    // Trailing-dot and non-trailing-dot .sql-psc.goog targets.
+    String lowerPsc = "0123456789ab.fedcba9876543.europe-north2.sql-psc.goog";
+    String pscIcn = "my-project:europe-north2:my-instance";
+    for (String mixedPsc :
+        Arrays.asList(
+            "0123456789AB.FEDCBA9876543.Europe-North2.SQL-PSC.GOOG.",
+            "0123456789AB.FEDCBA9876543.Europe-North2.SQL-PSC.GOOG")) {
+      FakeConnectionInfoRepository fakeRepo = new FakeConnectionInfoRepository();
+      fakeRepo.putResolution("europe-north2", lowerPsc + ".", pscIcn);
+      FakeDnsResolver pscDns = new FakeDnsResolver();
+      pscDns.putCname(dnsName, mixedPsc);
+      DnsInstanceConnectionNameResolver pscResolver =
+          new DnsInstanceConnectionNameResolver(pscDns, fakeRepo);
+      CloudSqlInstanceName pscResult = pscResolver.resolve(dnsName);
+      assertThat(pscResult.getConnectionName()).isEqualTo(pscIcn);
+      assertThat(pscResult.getDomainName()).isEqualTo(dnsName);
+    }
+  }
 }

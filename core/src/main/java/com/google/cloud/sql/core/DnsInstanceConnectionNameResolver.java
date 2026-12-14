@@ -19,6 +19,7 @@ package com.google.cloud.sql.core;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -85,7 +86,7 @@ class DnsInstanceConnectionNameResolver implements InstanceConnectionNameResolve
     for (int depth = 0; depth < 10; depth++) {
       String cleanCurrent =
           current.endsWith(".") ? current.substring(0, current.length() - 1) : current;
-      if (!visited.add(cleanCurrent.toLowerCase())) {
+      if (!visited.add(cleanCurrent.toLowerCase(Locale.ROOT))) {
         throw new IllegalArgumentException(
             String.format("CNAME loop detected for \"%s\"", current));
       }
@@ -95,7 +96,8 @@ class DnsInstanceConnectionNameResolver implements InstanceConnectionNameResolve
       }
 
       Matcher pscDnsMatcher =
-          CloudSqlInstanceName.INSTANCE_DNS_NAME_PATTERN.matcher(cleanCurrent.toLowerCase());
+          CloudSqlInstanceName.INSTANCE_DNS_NAME_PATTERN.matcher(
+              cleanCurrent.toLowerCase(Locale.ROOT));
       if (pscDnsMatcher.matches() && !pscDnsMatcher.group(3).equals("global")) {
         String region = pscDnsMatcher.group(3);
         String dnsNameWithDot = cleanCurrent.endsWith(".") ? cleanCurrent : cleanCurrent + ".";
@@ -125,7 +127,7 @@ class DnsInstanceConnectionNameResolver implements InstanceConnectionNameResolve
       if (cname != null && !cname.isEmpty()) {
         // Preserve any trailing dot returned by DNS CNAME records so subsequent CNAME-hop lookups
         // remain absolute FQDNs.
-        current = cname;
+        current = cname.toLowerCase(Locale.ROOT);
         continue;
       }
 
