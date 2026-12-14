@@ -25,6 +25,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.BiConsumer;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.naming.InvalidNameException;
 import javax.naming.ldap.LdapName;
@@ -52,9 +53,10 @@ import org.slf4j.LoggerFactory;
  *       legacy per-instance internal CA certificates.
  *   <li>Check that the server cert contains a SubjectAlternativeName matching the authorized domain
  *       name in the connector configuration OR the DNS name from the instance metadata.
- *   <li>If the SubjectAlternativeName does not match, and if the server cert Subject.CN field is
- *       not empty, check that the Subject.CN field contains the instance name. Reject the
- *       certificate if both the SAN check and CN checks fail.
+ *   <li>For legacy internal-CA certificates, if the SubjectAlternativeName does not match, and if
+ *       the server cert Subject.CN field is not empty, check that the Subject.CN field contains the
+ *       instance name. Reject the certificate if both the SAN check and CN checks fail.
+ *       CAS-managed certificates never fall back to Subject.CN matching.
  * </ol>
  *
  * <p>To summarize the deviations from standard TLS hostname verification:
@@ -75,8 +77,15 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
   private static final Pattern SQL_SERVER_GLOBAL_PRIMARY_DNS_PATTERN =
       Pattern.compile(
           "^primary\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-              + "\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+              + "\\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)"
               + "\\.global\\.sql-psa(?:-autopush)?\\.goog$");
+
+  private static final Pattern REGIONAL_CLOUD_SQL_DNS_PATTERN =
+      Pattern.compile(
+          "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+              + "\\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)"
+              + "\\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)"
+              + "\\.sql(?:-psa|-psc)?(?:-autopush)?\\.goog$");
 
   // Matches Google-managed Cloud SQL DNS suffixes (*.sql.goog, *.sql-psa.goog, *.sql-psc.goog,
   // *.sql-psa-autopush.goog, etc.). These domains must only be authorized via
@@ -173,6 +182,7 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
     }
 
     final String domainName = instanceMetadata.getInstanceName().getDomainName();
+    final boolean isCas = instanceMetadata.isCasManagedCertificate();
     if (!Strings.isNullOrEmpty(domainName)) {
       // If the connector is configured using a DNS name, verify that it appears in the target
       // instance's authoritative Admin API metadata (dnsNames, legacy dnsName, or non-Google
@@ -183,8 +193,7 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
       boolean tempSqlServerException =
           !authorized && isTemporarySqlServerGlobalPrimaryException(domainName);
       if (!authorized && !tempSqlServerException) {
-        if (instanceMetadata.isCasManagedCertificate()
-            || isGoogleManagedCloudSqlDomain(domainName)) {
+        if (isCas || isGoogleManagedCloudSqlDomain(domainName)) {
           throw new CertificateException(
               "Server certificate does not contain expected name '"
                   + domainName
@@ -204,11 +213,23 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
               e);
         }
       }
-      checkSan(domainName, chain, !tempSqlServerException, true);
+      checkSan(
+          domainName,
+          chain,
+          /* allowCnFallback= */ !tempSqlServerException && !isCas,
+          /* warnOnCnFallback= */ true);
     } else if (!Strings.isNullOrEmpty(instanceMetadata.getDnsName())) {
       // If the connector is configured with an instance name, validate the DNS name from
       // the instance metadata.
-      checkSan(instanceMetadata.getDnsName(), chain, true, false);
+      checkSan(
+          instanceMetadata.getDnsName(),
+          chain,
+          /* allowCnFallback= */ !isCas,
+          /* warnOnCnFallback= */ false);
+    } else if (isCas) {
+      throw new CertificateException(
+          "Instance metadata has no DNS name for Cloud SQL instance "
+              + instanceMetadata.getInstanceName());
     } else {
       // If the instance metadata does not contain a domain name, and the connector was not
       // configured with a domain name, use legacy CN validation.
@@ -243,7 +264,8 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
 
   /**
    * Temporary exception allowing SQL Server Enterprise Plus PSA globalPrimaryDnsName write
-   * endpoints before ConnectSettings.dnsNames includes them in production.
+   * endpoints before ConnectSettings.dnsNames includes them in production, scoped to the target
+   * instance's project label from its regional Google-managed DNS names.
    *
    * <p>TODO: Remove this temporary exception once ConnectSettings.dnsNames includes
    * globalPrimaryDnsName in production.
@@ -254,13 +276,47 @@ class InstanceCheckingTrustManger extends X509ExtendedTrustManager {
         || !dbVersion.toUpperCase(Locale.ROOT).startsWith("SQLSERVER")) {
       return false;
     }
-    String normalizedDomain = stripTrailingDot(domainName);
-    if (Strings.isNullOrEmpty(normalizedDomain)) {
+    String normalizedDomain = normalizeDnsName(domainName);
+    if (normalizedDomain.isEmpty()) {
       return false;
     }
-    return SQL_SERVER_GLOBAL_PRIMARY_DNS_PATTERN
-        .matcher(normalizedDomain.toLowerCase(Locale.ROOT))
-        .matches();
+    Matcher domainMatcher = SQL_SERVER_GLOBAL_PRIMARY_DNS_PATTERN.matcher(normalizedDomain);
+    if (!domainMatcher.matches()) {
+      return false;
+    }
+    String expectedProjectLabel = domainMatcher.group(1);
+
+    List<String> candidates = new ArrayList<>();
+    if (instanceMetadata.getDnsNames() != null) {
+      candidates.addAll(instanceMetadata.getDnsNames());
+    }
+    if (!Strings.isNullOrEmpty(instanceMetadata.getDnsName())) {
+      candidates.add(instanceMetadata.getDnsName());
+    }
+
+    boolean hasRegionalDnsName = false;
+    for (String candidate : candidates) {
+      String normalizedCandidate = normalizeDnsName(candidate);
+      if (normalizedCandidate.isEmpty()) {
+        continue;
+      }
+      Matcher regionalMatcher = REGIONAL_CLOUD_SQL_DNS_PATTERN.matcher(normalizedCandidate);
+      if (!regionalMatcher.matches()) {
+        continue;
+      }
+      String region = regionalMatcher.group(2);
+      if ("global".equals(region)) {
+        continue;
+      }
+      hasRegionalDnsName = true;
+      if (expectedProjectLabel.equals(regionalMatcher.group(1))) {
+        return true;
+      }
+    }
+    if (hasRegionalDnsName) {
+      return false;
+    }
+    return !instanceMetadata.isCasManagedCertificate();
   }
 
   static boolean isGoogleManagedCloudSqlDomain(String domainName) {

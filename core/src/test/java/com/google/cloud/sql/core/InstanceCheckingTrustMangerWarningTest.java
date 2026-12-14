@@ -217,6 +217,23 @@ public class InstanceCheckingTrustMangerWarningTest {
     assertThrows(
         CertificateException.class, () -> badCnTm.checkServerTrusted(badCnCert, "UNKNOWN"));
 
+    X509Certificate[] casCnOnlyCert =
+        generator.createServerCertificate("myProject:myInstance", null, true);
+    InstanceCheckingTrustManger casNoDnsTm =
+        newTrustManager(
+            "myProject:myRegion:myInstance",
+            null,
+            null,
+            Collections.emptyList(),
+            true,
+            "",
+            warnings);
+    CertificateException noDnsEx =
+        assertThrows(
+            CertificateException.class,
+            () -> casNoDnsTm.checkServerTrusted(casCnOnlyCert, "UNKNOWN"));
+    assertTrue(noDnsEx.getMessage().contains("Instance metadata has no DNS name"));
+
     assertTrue(warnings.isEmpty());
   }
 
