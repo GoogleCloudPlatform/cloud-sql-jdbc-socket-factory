@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.31.3](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/compare/v1.31.2...v1.31.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* do not follow redirects on SQL Admin API requests ([#2404](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2404)) ([463a86d](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/463a86d8cdbed945ef7a42f7e34df195c98aba19))
+* Improve DNS resolution handling ([#2409](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2409)) ([2f747bb](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/2f747bb4352b83c5e544fa2a9397658d2565fa17))
+* update dependencies to latest ([#2389](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2389)) ([2746ed7](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/2746ed7068a0f32ed5621ddbacfe40ed657342cf))
+* update dependencies to latest ([#2391](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2391)) ([4c6d627](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/4c6d6271bc2abc010c6dd5e578682d7752a6cfe8))
+* update dependencies to latest ([#2393](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2393)) ([26c1761](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/26c17619c070e5124492d9a82f4bd727714a61cf))
+* update dependencies to latest ([#2395](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2395)) ([2dd4f70](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/2dd4f70d291f80112bc5ac932243f75dd6f0b18a))
+* update dependencies to latest ([#2399](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2399)) ([71457bf](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/71457bf0a1adaf3ec82ed0edfae8e2d7132580c0))
+* update dependencies to latest ([#2405](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/issues/2405)) ([7733ade](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/commit/7733adedd193d097cff70dfe3cef97c450636f0d))
+
 ## [1.31.2](https://github.com/GoogleCloudPlatform/cloud-sql-jdbc-socket-factory/compare/v1.31.1...v1.31.2) (2026-12-03)
 
 
