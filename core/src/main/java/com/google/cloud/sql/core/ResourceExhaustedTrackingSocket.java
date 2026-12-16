@@ -33,15 +33,28 @@ class ResourceExhaustedTrackingSocket extends Socket {
   private final Socket socket;
   private final Consumer<Throwable> onResourceExhausted;
   private final Runnable onSuccess;
+  private final Consumer<Throwable> onInitialError;
+  private final Runnable onClose;
   private volatile boolean firstReadDone = false;
   private final InputStream in;
   private final OutputStream out;
 
   ResourceExhaustedTrackingSocket(
       Socket socket, Consumer<Throwable> onResourceExhausted, Runnable onSuccess) {
+    this(socket, onResourceExhausted, onSuccess, null, null);
+  }
+
+  ResourceExhaustedTrackingSocket(
+      Socket socket,
+      Consumer<Throwable> onResourceExhausted,
+      Runnable onSuccess,
+      Consumer<Throwable> onInitialError,
+      Runnable onClose) {
     this.socket = socket;
     this.onResourceExhausted = onResourceExhausted;
     this.onSuccess = onSuccess;
+    this.onInitialError = onInitialError;
+    this.onClose = onClose;
     this.in = new TrackingInputStream();
     this.out = new TrackingOutputStream();
   }
@@ -58,7 +71,13 @@ class ResourceExhaustedTrackingSocket extends Socket {
 
   @Override
   public void close() throws IOException {
-    socket.close();
+    try {
+      socket.close();
+    } finally {
+      if (onClose != null) {
+        onClose.run();
+      }
+    }
   }
 
   @Override
@@ -189,6 +208,9 @@ class ResourceExhaustedTrackingSocket extends Socket {
         if (isResourceExhausted(e)) {
           onResourceExhausted.accept(e);
         }
+        if (!firstReadDone && onInitialError != null) {
+          onInitialError.accept(e);
+        }
         throw e;
       }
     }
@@ -200,6 +222,9 @@ class ResourceExhaustedTrackingSocket extends Socket {
       } catch (IOException e) {
         if (isResourceExhausted(e)) {
           onResourceExhausted.accept(e);
+        }
+        if (!firstReadDone && onInitialError != null) {
+          onInitialError.accept(e);
         }
         throw e;
       }
@@ -213,6 +238,9 @@ class ResourceExhaustedTrackingSocket extends Socket {
         if (isResourceExhausted(e)) {
           onResourceExhausted.accept(e);
         }
+        if (!firstReadDone && onInitialError != null) {
+          onInitialError.accept(e);
+        }
         throw e;
       }
     }
@@ -224,6 +252,9 @@ class ResourceExhaustedTrackingSocket extends Socket {
       } catch (IOException e) {
         if (isResourceExhausted(e)) {
           onResourceExhausted.accept(e);
+        }
+        if (!firstReadDone && onInitialError != null) {
+          onInitialError.accept(e);
         }
         throw e;
       }
@@ -263,6 +294,9 @@ class ResourceExhaustedTrackingSocket extends Socket {
       } catch (IOException e) {
         if (isResourceExhausted(e)) {
           onResourceExhausted.accept(e);
+        }
+        if (!firstReadDone && onInitialError != null) {
+          onInitialError.accept(e);
         }
         throw e;
       }

@@ -1,0 +1,585 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.google.cloud.sql.core;
+
+import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
+
+import com.google.api.MetricDescriptor;
+import com.google.api.client.googleapis.json.GoogleJsonError;
+import com.google.api.client.googleapis.json.GoogleJsonResponseException;
+import com.google.api.client.http.HttpHeaders;
+import com.google.api.client.http.HttpResponseException;
+import com.google.api.gax.core.NoCredentialsProvider;
+import com.google.api.gax.grpc.GrpcStatusCode;
+import com.google.api.gax.grpc.GrpcTransportChannel;
+import com.google.api.gax.rpc.ApiExceptionFactory;
+import com.google.api.gax.rpc.ErrorDetails;
+import com.google.api.gax.rpc.FixedTransportChannelProvider;
+import com.google.cloud.monitoring.v3.MetricServiceClient;
+import com.google.cloud.monitoring.v3.MetricServiceSettings;
+import com.google.cloud.sql.AuthType;
+import com.google.cloud.sql.ComputePlatform;
+import com.google.cloud.sql.IpType;
+import com.google.monitoring.v3.CreateTimeSeriesRequest;
+import com.google.monitoring.v3.MetricServiceGrpc;
+import com.google.monitoring.v3.TimeSeries;
+import com.google.protobuf.Any;
+import com.google.protobuf.Empty;
+import com.google.rpc.ErrorInfo;
+import io.grpc.ManagedChannel;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.inprocess.InProcessChannelBuilder;
+import io.grpc.inprocess.InProcessServerBuilder;
+import io.grpc.stub.StreamObserver;
+import io.grpc.testing.GrpcCleanupRule;
+import java.io.IOException;
+import java.net.Socket;
+import java.net.UnknownHostException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.naming.NameNotFoundException;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.JUnit4;
+
+@RunWith(JUnit4.class)
+public class TelemetryTest {
+  @Rule public final GrpcCleanupRule grpcCleanup = new GrpcCleanupRule();
+
+  private FakeMetricService fakeService;
+  private MetricServiceClient metricClient;
+  private ScheduledExecutorService executor;
+
+  private static final class FakeMetricService extends MetricServiceGrpc.MetricServiceImplBase {
+    final List<CreateTimeSeriesRequest> requests = new CopyOnWriteArrayList<>();
+    final AtomicReference<Status> nextError = new AtomicReference<>();
+
+    @Override
+    public void createServiceTimeSeries(
+        CreateTimeSeriesRequest request, StreamObserver<Empty> responseObserver) {
+      Status err = nextError.get();
+      if (err != null) {
+        responseObserver.onError(err.asRuntimeException());
+        return;
+      }
+      requests.add(request);
+      responseObserver.onNext(Empty.getDefaultInstance());
+      responseObserver.onCompleted();
+    }
+  }
+
+  @Before
+  public void setUp() throws Exception {
+    ServiceTimeSeriesExporter.resetPermanentErrorWarningForTests();
+    fakeService = new FakeMetricService();
+    String serverName = InProcessServerBuilder.generateName();
+    grpcCleanup.register(
+        InProcessServerBuilder.forName(serverName)
+            .directExecutor()
+            .addService(fakeService)
+            .build()
+            .start());
+    ManagedChannel channel =
+        grpcCleanup.register(InProcessChannelBuilder.forName(serverName).directExecutor().build());
+    MetricServiceSettings settings =
+        MetricServiceSettings.newBuilder()
+            .setTransportChannelProvider(
+                FixedTransportChannelProvider.create(GrpcTransportChannel.create(channel)))
+            .setCredentialsProvider(NoCredentialsProvider.create())
+            .build();
+    metricClient = MetricServiceClient.create(settings);
+    executor = Executors.newSingleThreadScheduledExecutor();
+  }
+
+  @After
+  public void tearDown() {
+    ServiceTimeSeriesExporter.warnSink = msg -> {};
+    ServiceTimeSeriesExporter.resetPermanentErrorWarningForTests();
+    if (metricClient != null) {
+      metricClient.close();
+    }
+    if (executor != null) {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testExponentialBuckets() {
+    List<Double> lat = TelemetryConstants.CONNECT_LATENCY_BUCKETS_MS;
+    assertThat(lat).hasSize(20);
+    assertThat(lat.get(0)).isEqualTo(1.0);
+    assertThat(lat.get(lat.size() - 1)).isEqualTo(300_000.0);
+    for (int i = 1; i < lat.size(); i++) {
+      assertThat(lat.get(i)).isGreaterThan(lat.get(i - 1));
+    }
+
+    List<Double> dur = TelemetryConstants.CONNECTION_DURATION_BUCKETS_S;
+    assertThat(dur).hasSize(50);
+    assertThat(dur.get(0)).isEqualTo(0.1);
+    assertThat(dur.get(dur.size() - 1)).isEqualTo(86_400.0);
+    for (int i = 1; i < dur.size(); i++) {
+      assertThat(dur.get(i)).isGreaterThan(dur.get(i - 1));
+    }
+  }
+
+  @Test
+  public void testComputePlatformParsing() {
+    assertThat(ComputePlatform.fromString("gce")).isEqualTo(ComputePlatform.GCE);
+    assertThat(ComputePlatform.fromString("GKE")).isEqualTo(ComputePlatform.GKE);
+    assertThat(ComputePlatform.fromString(" cloud_run ")).isEqualTo(ComputePlatform.CLOUD_RUN);
+    assertThat(ComputePlatform.fromString("app_engine")).isEqualTo(ComputePlatform.APP_ENGINE);
+    assertThat(ComputePlatform.fromString("cloud_functions"))
+        .isEqualTo(ComputePlatform.CLOUD_FUNCTIONS);
+    assertThat(ComputePlatform.fromString("ai_studio")).isEqualTo(ComputePlatform.AI_STUDIO);
+    assertThrows(IllegalArgumentException.class, () -> ComputePlatform.fromString(null));
+    assertThrows(IllegalArgumentException.class, () -> ComputePlatform.fromString("   "));
+    assertThrows(IllegalArgumentException.class, () -> ComputePlatform.fromString("aws_lambda"));
+  }
+
+  @Test
+  public void testIsDefaultUniverseEndpoint() {
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint(null)).isTrue();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("")).isTrue();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("https://sqladmin.googleapis.com/"))
+        .isTrue();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("sqladmin.googleapis.com")).isTrue();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("googleapis.com")).isTrue();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("https://sqladmin.googleapis.com.:443"))
+        .isTrue();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("https://sqladmin.s3nsapis.fr/"))
+        .isFalse();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("https://notgoogleapis.com/"))
+        .isFalse();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("http://localhost:8080/")).isFalse();
+  }
+
+  @Test
+  public void testDetectors() {
+    assertThat(TelemetryConstants.detectDatabaseEngineType("MYSQL_8_0")).isEqualTo("mysql");
+    assertThat(TelemetryConstants.detectDatabaseEngineType("POSTGRES_15")).isEqualTo("postgresql");
+    assertThat(TelemetryConstants.detectDatabaseEngineType("SQLSERVER_2022_STANDARD"))
+        .isEqualTo("sqlserver");
+    assertThat(TelemetryConstants.detectDatabaseEngineType("OTHER")).isEqualTo("unknown");
+    assertThat(TelemetryConstants.detectDatabaseEngineType(null)).isEqualTo("unknown");
+
+    assertThat(TelemetryConstants.parseClientRegionFromZone("projects/123/zones/us-central1-a"))
+        .isEqualTo("us-central1");
+    assertThat(TelemetryConstants.parseClientRegionFromZone("europe-west4-b"))
+        .isEqualTo("europe-west4");
+    assertThat(TelemetryConstants.parseClientRegionFromZone(null)).isEqualTo("unknown");
+
+    Map<String, String> env = new HashMap<>();
+    assertThat(TelemetryConstants.detectComputePlatform(env::get, false)).isEqualTo("unknown");
+    assertThat(TelemetryConstants.detectComputePlatform(env::get, true)).isEqualTo("gce");
+    env.put("FUNCTION_NAME", "fn");
+    assertThat(TelemetryConstants.detectComputePlatform(env::get, true))
+        .isEqualTo("cloud_functions");
+    env.put("GAE_SERVICE", "svc");
+    assertThat(TelemetryConstants.detectComputePlatform(env::get, true)).isEqualTo("app_engine");
+    env.put("K_SERVICE", "run");
+    assertThat(TelemetryConstants.detectComputePlatform(env::get, true)).isEqualTo("cloud_run");
+    env.put("KUBERNETES_SERVICE_HOST", "10.0.0.1");
+    assertThat(TelemetryConstants.detectComputePlatform(env::get, true)).isEqualTo("gke");
+  }
+
+  @Test
+  public void testClassifyDialErrorPrecedence() {
+    assertClassified(
+        TelemetryConstants.classifyDialError(null, false), "", TelemetryConstants.CONNECT_SUCCESS);
+    assertClassified(
+        TelemetryConstants.classifyDialError(new ResourceExhaustedException("quota"), true),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_RESOURCE_EXHAUSTED);
+    assertClassified(
+        TelemetryConstants.classifyDialError(
+            Status.RESOURCE_EXHAUSTED.withDescription("limit").asRuntimeException(), false),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_RESOURCE_EXHAUSTED);
+    assertClassified(
+        TelemetryConstants.classifyDialError(
+            Status.PERMISSION_DENIED.withDescription("denied").asRuntimeException(), false),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_AUTH_ERROR);
+    assertClassified(
+        TelemetryConstants.classifyDialError(
+            Status.UNAUTHENTICATED.withDescription("unauth").asRuntimeException(), false),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_AUTH_ERROR);
+    assertClassified(
+        TelemetryConstants.classifyDialError(
+            Status.UNAVAILABLE.withDescription("down").asRuntimeException(), false),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_API_CALL_FAILED);
+    assertClassified(
+        TelemetryConstants.classifyDialError(
+            Status.DEADLINE_EXCEEDED.withDescription("slow").asRuntimeException(), false),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_API_CALL_FAILED);
+
+    GoogleJsonError rateLimit = new GoogleJsonError();
+    GoogleJsonError.ErrorInfo info = new GoogleJsonError.ErrorInfo();
+    info.setReason("rateLimitExceeded");
+    rateLimit.setErrors(Collections.singletonList(info));
+    GoogleJsonResponseException gjre403Rate =
+        new GoogleJsonResponseException(
+            new HttpResponseException.Builder(403, "Forbidden", new HttpHeaders()), rateLimit);
+    assertClassified(
+        TelemetryConstants.classifyDialError(gjre403Rate, true),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_RESOURCE_EXHAUSTED);
+
+    HttpResponseException http403 =
+        new HttpResponseException.Builder(403, "Forbidden", new HttpHeaders()).build();
+    assertClassified(
+        TelemetryConstants.classifyDialError(http403, true),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_AUTH_ERROR);
+    HttpResponseException http429 =
+        new HttpResponseException.Builder(429, "Too Many Requests", new HttpHeaders()).build();
+    assertClassified(
+        TelemetryConstants.classifyDialError(http429, true),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_RESOURCE_EXHAUSTED);
+
+    assertClassified(
+        TelemetryConstants.classifyDialError(new IllegalArgumentException("bad"), true),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_USER_ERROR);
+    assertClassified(
+        TelemetryConstants.classifyDialError(new UnknownHostException("no-host"), true),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_DNS_LOOKUP_ERROR);
+    assertClassified(
+        TelemetryConstants.classifyDialError(new NameNotFoundException("nxdomain"), true),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_DNS_LOOKUP_ERROR);
+    assertClassified(
+        TelemetryConstants.classifyDialError(new IOException("refresh failed"), true),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_REFRESH_FAILED_ERROR);
+    assertClassified(
+        TelemetryConstants.classifyDialError(new IOException("tcp reset"), false),
+        TelemetryConstants.UNKNOWN_VALUE,
+        TelemetryConstants.STATUS_UNKNOWN_ERROR);
+  }
+
+  private static void assertClassified(
+      TelemetryConstants.ClassifiedError got, String part, String status) {
+    assertThat(got.connectionPart).isEqualTo(part);
+    assertThat(got.status).isEqualTo(status);
+  }
+
+  @Test
+  public void testProjectProviderExportsAllFiveMetricsWithResourceLabelsAndBounds() {
+    TelemetryManager.ProjectProvider provider =
+        new TelemetryManager.ProjectProvider(
+            "my-proj",
+            metricClient,
+            executor,
+            "uid-123",
+            "billing-app",
+            "us-central1",
+            "gke",
+            "1.31.3",
+            "sa@my-proj.iam.gserviceaccount.com",
+            TimeUnit.MINUTES.toMillis(10));
+
+    MetricRecorder mr = provider.createRecorder("my-proj", "us-central1", "my-inst", "postgresql");
+    MetricAttributes ok = MetricAttributes.success(AuthType.IAM, IpType.PRIVATE);
+    mr.recordOpenConnection(ok);
+    mr.recordConnectLatencies(ok, 42.5);
+    mr.recordOpenConnectionCount(ok);
+    mr.recordClosedConnection(ok);
+    mr.recordClosedConnectionCount(ok);
+    mr.recordConnectionDuration(ok, 12.25);
+
+    assertThat(provider.shutdown().join(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+    assertThat(fakeService.requests).isNotEmpty();
+
+    Map<String, TimeSeries> byType = new HashMap<>();
+    for (CreateTimeSeriesRequest req : fakeService.requests) {
+      assertThat(req.getName()).isEqualTo("projects/my-proj");
+      for (TimeSeries ts : req.getTimeSeriesList()) {
+        byType.put(ts.getMetric().getType(), ts);
+      }
+    }
+
+    assertThat(byType.keySet())
+        .containsExactly(
+            "cloudsql.googleapis.com/client/connector/open_connection_count",
+            "cloudsql.googleapis.com/client/connector/connect_latencies",
+            "cloudsql.googleapis.com/client/connector/open_connections",
+            "cloudsql.googleapis.com/client/connector/closed_connection_count",
+            "cloudsql.googleapis.com/client/connector/connection_durations");
+
+    for (TimeSeries ts : byType.values()) {
+      assertThat(ts.getResource().getType()).isEqualTo("cloudsql.googleapis.com/InstanceClient");
+      Map<String, String> res = ts.getResource().getLabelsMap();
+      assertThat(res).containsEntry("resource_container", "my-proj");
+      assertThat(res).containsEntry("resource_id", "my-proj:my-inst");
+      assertThat(res).containsEntry("client_uid", "uid-123");
+      assertThat(res).containsEntry("application_name", "billing-app");
+      assertThat(res).containsEntry("region", "us-central1");
+      assertThat(res).containsEntry("client_region", "us-central1");
+      assertThat(res).containsEntry("compute_platform", "gke");
+      assertThat(res).containsEntry("connector_type", "java");
+      assertThat(res).containsEntry("connector_version", "1.31.3");
+      assertThat(res).containsEntry("database_engine_type", "postgresql");
+      assertThat(res).hasSize(10);
+    }
+
+    TimeSeries openConn = byType.get("cloudsql.googleapis.com/client/connector/open_connections");
+    assertThat(openConn.getMetricKind()).isEqualTo(MetricDescriptor.MetricKind.GAUGE);
+    assertThat(openConn.getPoints(0).getInterval().hasStartTime()).isFalse();
+    assertThat(openConn.getPoints(0).getValue().getInt64Value()).isEqualTo(0L);
+
+    TimeSeries openCount =
+        byType.get("cloudsql.googleapis.com/client/connector/open_connection_count");
+    assertThat(openCount.getMetricKind()).isEqualTo(MetricDescriptor.MetricKind.CUMULATIVE);
+    assertThat(openCount.getPoints(0).getInterval().hasStartTime()).isTrue();
+    assertThat(openCount.getMetric().getLabelsMap()).containsEntry("instance_auth_type", "iam");
+    assertThat(openCount.getMetric().getLabelsMap()).containsEntry("instance_ip_type", "private");
+    assertThat(openCount.getMetric().getLabelsMap()).containsEntry("connection_part", "");
+    assertThat(openCount.getMetric().getLabelsMap()).containsEntry("status", "success");
+
+    TimeSeries latTs = byType.get("cloudsql.googleapis.com/client/connector/connect_latencies");
+    assertThat(
+            latTs
+                .getPoints(0)
+                .getValue()
+                .getDistributionValue()
+                .getBucketOptions()
+                .getExplicitBuckets()
+                .getBoundsList())
+        .hasSize(20);
+
+    TimeSeries durTs = byType.get("cloudsql.googleapis.com/client/connector/connection_durations");
+    assertThat(
+            durTs
+                .getPoints(0)
+                .getValue()
+                .getDistributionValue()
+                .getBucketOptions()
+                .getExplicitBuckets()
+                .getBoundsList())
+        .hasSize(50);
+  }
+
+  @Test
+  public void testExporterBatchesOver200TimeSeries() {
+    TelemetryManager.ProjectProvider provider =
+        new TelemetryManager.ProjectProvider(
+            "my-proj",
+            metricClient,
+            executor,
+            "uid-batch",
+            "",
+            "unknown",
+            "unknown",
+            "1.31.3",
+            "",
+            TimeUnit.MINUTES.toMillis(10));
+
+    // Create 205 distinct resource_id series on open_connection_count.
+    for (int i = 0; i < 205; i++) {
+      MetricRecorder mr = provider.createRecorder("my-proj", "us-central1", "inst-" + i, "mysql");
+      mr.recordOpenConnectionCount(MetricAttributes.success(AuthType.PASSWORD, IpType.PUBLIC));
+    }
+
+    assertThat(provider.shutdown().join(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+    assertThat(fakeService.requests.size()).isAtLeast(2);
+    int totalSeries = 0;
+    for (CreateTimeSeriesRequest req : fakeService.requests) {
+      assertThat(req.getTimeSeriesCount()).isAtMost(TelemetryConstants.MAX_BATCH_WRITE);
+      totalSeries += req.getTimeSeriesCount();
+    }
+    assertThat(totalSeries).isEqualTo(205);
+  }
+
+  @Test
+  public void testExporterBackoffPermanentWarningAndHints() {
+    List<String> warnings = new ArrayList<>();
+    ServiceTimeSeriesExporter.warnSink = warnings::add;
+    ServiceTimeSeriesExporter exporter =
+        new ServiceTimeSeriesExporter(
+            "my-proj",
+            metricClient,
+            "sa@my-proj.iam.gserviceaccount.com",
+            1_000L,
+            4_000L,
+            200L,
+            800L);
+
+    // 1. Permanent PERMISSION_DENIED sets initial permanent backoff and emits warning ONCE.
+    StatusRuntimeException denied =
+        Status.PERMISSION_DENIED.withDescription("permission denied").asRuntimeException();
+    exporter.handleExportError(denied);
+    assertThat(exporter.getBackoffMsForTests()).isEqualTo(1_000L);
+    assertThat(warnings).hasSize(1);
+    assertThat(warnings.get(0)).doesNotContain("\n");
+    assertThat(warnings.get(0)).contains("roles/monitoring.metricWriter");
+    assertThat(warnings.get(0)).contains("sa@my-proj.iam.gserviceaccount.com");
+    assertThat(warnings.get(0)).contains("cloudSqlEnableBuiltInMetrics=false");
+
+    // Second permanent failure doubles backoff and does NOT warn again.
+    exporter.handleExportError(denied);
+    assertThat(exporter.getBackoffMsForTests()).isEqualTo(2_000L);
+    assertThat(warnings).hasSize(1);
+
+    // 2. Transient UNAVAILABLE resets tier to transient backoff.
+    exporter.handleExportError(Status.UNAVAILABLE.withDescription("down").asRuntimeException());
+    assertThat(exporter.getBackoffMsForTests()).isEqualTo(200L);
+
+    // 3. Benign CANCELLED and 30s write-too-frequent do not change backoff.
+    exporter.handleExportError(Status.CANCELLED.withDescription("ctx").asRuntimeException());
+    assertThat(exporter.getBackoffMsForTests()).isEqualTo(200L);
+    exporter.handleExportError(
+        Status.INVALID_ARGUMENT
+            .withDescription(
+                "One or more TimeSeries could not be written: points must be written more"
+                    + " frequently than the maximum sampling period")
+            .asRuntimeException());
+    assertThat(exporter.getBackoffMsForTests()).isEqualTo(200L);
+
+    // 4. All 4 remediation hints.
+    ErrorDetails scopeDetails =
+        ErrorDetails.builder()
+            .setRawErrorMessages(
+                Collections.singletonList(
+                    Any.pack(
+                        ErrorInfo.newBuilder()
+                            .setReason("ACCESS_TOKEN_SCOPE_INSUFFICIENT")
+                            .build())))
+            .build();
+    Exception scopeErr =
+        ApiExceptionFactory.createException(
+            "insufficient",
+            null,
+            GrpcStatusCode.of(Status.Code.PERMISSION_DENIED),
+            false,
+            scopeDetails);
+    String scopeHint =
+        exporter.remediationHint(
+            scopeErr, TelemetryConstants.collectChain(scopeErr), Status.Code.PERMISSION_DENIED);
+    assertThat(scopeHint).contains(TelemetryConstants.MONITORING_WRITE_SCOPE);
+
+    ErrorDetails disabledDetails =
+        ErrorDetails.builder()
+            .setRawErrorMessages(
+                Collections.singletonList(
+                    Any.pack(
+                        ErrorInfo.newBuilder()
+                            .setReason("SERVICE_DISABLED")
+                            .putMetadata("containerInfo", "billing-proj-42")
+                            .build())))
+            .build();
+    Exception disabledErr =
+        ApiExceptionFactory.createException(
+            "disabled",
+            null,
+            GrpcStatusCode.of(Status.Code.PERMISSION_DENIED),
+            false,
+            disabledDetails);
+    String disabledHint =
+        exporter.remediationHint(
+            disabledErr,
+            TelemetryConstants.collectChain(disabledErr),
+            Status.Code.PERMISSION_DENIED);
+    assertThat(disabledHint).contains("monitoring.googleapis.com");
+    assertThat(disabledHint).contains("billing-proj-42");
+
+    StatusRuntimeException universeErr =
+        Status.UNAUTHENTICATED
+            .withDescription("configured universe domain mismatch")
+            .asRuntimeException();
+    String universeHint =
+        exporter.remediationHint(
+            universeErr, TelemetryConstants.collectChain(universeErr), Status.Code.UNAUTHENTICATED);
+    assertThat(universeHint).contains("cloudSqlUniverseDomain");
+  }
+
+  @Test
+  public void testInstrumentedSocketDoubleCloseIdempotent() throws Exception {
+    AtomicInteger closedGauge = new AtomicInteger();
+    AtomicInteger closedCount = new AtomicInteger();
+    AtomicInteger durations = new AtomicInteger();
+    MetricRecorder recorder =
+        new MetricRecorder() {
+          @Override
+          public void recordOpenConnection(MetricAttributes attrs) {}
+
+          @Override
+          public void recordClosedConnection(MetricAttributes attrs) {
+            closedGauge.incrementAndGet();
+          }
+
+          @Override
+          public void recordClosedConnectionCount(MetricAttributes attrs) {
+            closedCount.incrementAndGet();
+          }
+
+          @Override
+          public void recordConnectLatencies(MetricAttributes attrs, double latencyMs) {}
+
+          @Override
+          public void recordConnectionDuration(MetricAttributes attrs, double durationSec) {
+            durations.incrementAndGet();
+          }
+
+          @Override
+          public void recordOpenConnectionCount(MetricAttributes attrs) {}
+
+          @Override
+          public void setDatabaseEngine(String databaseEngineType) {}
+
+          @Override
+          public String getDatabaseEngine() {
+            return TelemetryConstants.UNKNOWN_VALUE;
+          }
+        };
+    InstrumentedSocket.Tracker tracker = new InstrumentedSocket.Tracker();
+    Socket delegate = new Socket();
+    InstrumentedSocket wrapped =
+        new InstrumentedSocket(
+            delegate,
+            recorder,
+            MetricAttributes.success(AuthType.PASSWORD, IpType.PUBLIC),
+            System.nanoTime(),
+            tracker);
+
+    wrapped.close();
+    wrapped.close();
+    tracker.tick();
+    assertThat(closedGauge.get()).isEqualTo(1);
+    assertThat(closedCount.get()).isEqualTo(1);
+    assertThat(durations.get()).isEqualTo(1);
+  }
+}

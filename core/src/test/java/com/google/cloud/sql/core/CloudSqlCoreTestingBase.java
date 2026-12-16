@@ -47,6 +47,7 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.junit.After;
 import org.junit.Before;
 
 public class CloudSqlCoreTestingBase {
@@ -130,6 +131,21 @@ public class CloudSqlCoreTestingBase {
 
   static byte[] decodeBase64StripWhitespace(String b64) {
     return Base64.getDecoder().decode(b64.replaceAll("\\s", ""));
+  }
+
+  @Before
+  public void isolateUnitTestTelemetry() {
+    TelemetryManager.clientFactoryOverride =
+        (creds, universeDomain, quotaProject, userAgent) -> {
+          throw new IOException("built-in metrics Monitoring client disabled in unit tests");
+        };
+    TelemetryManager.metadataFetcherOverride = url -> null;
+  }
+
+  @After
+  public void resetUnitTestTelemetry() {
+    TelemetryManager.clientFactoryOverride = null;
+    TelemetryManager.metadataFetcherOverride = null;
   }
 
   @Before

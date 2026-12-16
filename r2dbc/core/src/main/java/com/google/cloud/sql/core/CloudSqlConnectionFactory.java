@@ -35,36 +35,56 @@ public class CloudSqlConnectionFactory implements ConnectionFactory {
   private final Supplier<ConnectionFactoryProvider> supplier;
   private final ConnectionFactoryOptions.Builder builder;
   private final ConnectionConfig config;
+  private final Supplier<InternalConnectorRegistry> registrySupplier;
 
   /** Creates an instance of ConnectionFactory that pulls and sets host ip before delegating. */
   public CloudSqlConnectionFactory(
       ConnectionConfig config,
       Supplier<ConnectionFactoryProvider> supplier,
       ConnectionFactoryOptions.Builder builder) {
+    this(config, supplier, builder, InternalConnectorRegistry::getInstance);
+  }
+
+  CloudSqlConnectionFactory(
+      ConnectionConfig config,
+      Supplier<ConnectionFactoryProvider> supplier,
+      ConnectionFactoryOptions.Builder builder,
+      Supplier<InternalConnectorRegistry> registrySupplier) {
     this.config = config;
     this.supplier = supplier;
     this.builder = builder;
+    this.registrySupplier = registrySupplier;
   }
 
   @Override
   public Publisher<? extends Connection> create() {
-    String hostIp =
-        InternalConnectorRegistry.getInstance()
-            .getConnectionMetadata(config)
-            .getPreferredIpAddresses()
-            .get(0);
+    long startTimeNanos = System.nanoTime();
+    InternalConnectorRegistry registry = registrySupplier.get();
+    ConnectionMetadata metadata;
+    try {
+      metadata = registry.getConnectionMetadata(config);
+    } catch (RuntimeException err) {
+      registry.recordR2dbcConnectionFailure(config, null, startTimeNanos, err, true);
+      throw err;
+    }
+    String hostIp = metadata.getPreferredIpAddresses().get(0);
     builder.option(HOST, hostIp).option(PORT, SERVER_PROXY_PORT);
     return Mono.from(supplier.get().create(builder.build()).create())
-        .map(c -> new CloudSqlConnection(config, c));
+        .doOnError(
+            err ->
+                registry.recordR2dbcConnectionFailure(config, metadata, startTimeNanos, err, false))
+        .map(
+            c ->
+                new CloudSqlConnection(
+                    config,
+                    c,
+                    registry.recordR2dbcConnectionOpen(config, metadata, startTimeNanos)));
   }
 
   @Override
   public ConnectionFactoryMetadata getMetadata() {
     String hostIp =
-        InternalConnectorRegistry.getInstance()
-            .getConnectionMetadata(config)
-            .getPreferredIpAddresses()
-            .get(0);
+        registrySupplier.get().getConnectionMetadata(config).getPreferredIpAddresses().get(0);
     builder.option(HOST, hostIp).option(PORT, SERVER_PROXY_PORT);
     return supplier.get().create(builder.build()).getMetadata();
   }

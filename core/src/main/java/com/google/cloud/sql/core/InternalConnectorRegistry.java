@@ -206,6 +206,45 @@ public final class InternalConnectorRegistry {
     }
   }
 
+  /**
+   * Internal use only: Records an established R2DBC connection and returns an idempotent close
+   * callback.
+   */
+  public Runnable recordR2dbcConnectionOpen(
+      ConnectionConfig config, ConnectionMetadata metadata, long startTimeNanos) {
+    Connector connector =
+        config.getNamedConnector() != null
+            ? getNamedConnector(config.getNamedConnector())
+            : getConnector(config);
+    ConnectionConfig effective =
+        config.getNamedConnector() != null
+            ? config.withConnectorConfig(connector.getConfig())
+            : config;
+    return connector.recordExternalConnectionOpen(effective, metadata, startTimeNanos);
+  }
+
+  /** Internal use only: Records a failed R2DBC connection attempt. */
+  public void recordR2dbcConnectionFailure(
+      ConnectionConfig config,
+      ConnectionMetadata metadata,
+      long startTimeNanos,
+      Throwable err,
+      boolean isRefresh) {
+    Connector connector =
+        config.getNamedConnector() != null
+            ? getNamedConnector(config.getNamedConnector())
+            : getConnector(config);
+    ConnectionConfig effective =
+        config.getNamedConnector() != null
+            ? config.withConnectorConfig(connector.getConfig())
+            : config;
+    connector.recordExternalConnectionFailure(effective, metadata, startTimeNanos, err, isRefresh);
+  }
+
+  static String getConnectorVersion() {
+    return version;
+  }
+
   private static KeyPair generateRsaKeyPair() {
     KeyPairGenerator generator;
     try {
@@ -300,7 +339,7 @@ public final class InternalConnectorRegistry {
     System.setProperty(USER_TOKEN_PROPERTY_NAME, applicationName);
   }
 
-  private Connector getConnector(ConnectionConfig config) {
+  Connector getConnector(ConnectionConfig config) {
     return unnamedConnectors.computeIfAbsent(
         config.getConnectorConfig(), k -> createConnector(config.getConnectorConfig()));
   }

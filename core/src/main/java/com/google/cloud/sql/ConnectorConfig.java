@@ -57,6 +57,9 @@ public class ConnectorConfig {
   private final Duration sqlDataStreamTimeout;
   private final Duration resourceExhaustedCooldownPeriod;
   private final SecurityProviderLibrary securityProviderLibrary;
+  private final Boolean enableBuiltInMetrics;
+  private final String applicationName;
+  private final ComputePlatform computePlatform;
 
   private ConnectorConfig(
       String targetPrincipal,
@@ -74,7 +77,10 @@ public class ConnectorConfig {
       String sqlDataEndpoint,
       Duration sqlDataStreamTimeout,
       Duration resourceExhaustedCooldownPeriod,
-      SecurityProviderLibrary securityProviderLibrary) {
+      SecurityProviderLibrary securityProviderLibrary,
+      Boolean enableBuiltInMetrics,
+      String applicationName,
+      ComputePlatform computePlatform) {
     this.targetPrincipal = targetPrincipal;
     this.delegates = delegates;
     this.adminRootUrl = adminRootUrl;
@@ -91,6 +97,9 @@ public class ConnectorConfig {
     this.sqlDataStreamTimeout = sqlDataStreamTimeout;
     this.resourceExhaustedCooldownPeriod = resourceExhaustedCooldownPeriod;
     this.securityProviderLibrary = securityProviderLibrary;
+    this.enableBuiltInMetrics = enableBuiltInMetrics;
+    this.applicationName = applicationName;
+    this.computePlatform = computePlatform;
   }
 
   @Override
@@ -117,7 +126,10 @@ public class ConnectorConfig {
         && Objects.equal(sqlDataEndpoint, that.sqlDataEndpoint)
         && Objects.equal(sqlDataStreamTimeout, that.sqlDataStreamTimeout)
         && Objects.equal(resourceExhaustedCooldownPeriod, that.resourceExhaustedCooldownPeriod)
-        && Objects.equal(securityProviderLibrary, that.securityProviderLibrary);
+        && Objects.equal(securityProviderLibrary, that.securityProviderLibrary)
+        && Objects.equal(enableBuiltInMetrics, that.enableBuiltInMetrics)
+        && Objects.equal(applicationName, that.applicationName)
+        && Objects.equal(computePlatform, that.computePlatform);
   }
 
   @Override
@@ -138,7 +150,10 @@ public class ConnectorConfig {
         sqlDataEndpoint,
         sqlDataStreamTimeout,
         resourceExhaustedCooldownPeriod,
-        securityProviderLibrary);
+        securityProviderLibrary,
+        enableBuiltInMetrics,
+        applicationName,
+        computePlatform);
   }
 
   public String getTargetPrincipal() {
@@ -209,6 +224,32 @@ public class ConnectorConfig {
     return securityProviderLibrary;
   }
 
+  /**
+   * Returns whether built-in client metrics export is explicitly enabled or disabled, or {@code
+   * null} when unset (in which case metrics default to enabled in the {@code googleapis.com}
+   * universe and disabled in non-default universes or custom non-{@code googleapis.com} admin
+   * endpoints).
+   */
+  public Boolean getEnableBuiltInMetrics() {
+    return enableBuiltInMetrics;
+  }
+
+  /**
+   * Returns the user-declared {@code application_name} label for built-in client metrics, or {@code
+   * null} when unset.
+   */
+  public String getApplicationName() {
+    return applicationName;
+  }
+
+  /**
+   * Returns the explicit {@link ComputePlatform} override for the {@code compute_platform} label of
+   * built-in client metrics, or {@code null} to auto-detect.
+   */
+  public ComputePlatform getComputePlatform() {
+    return computePlatform;
+  }
+
   /** The builder for the ConnectionConfig. */
   public static class Builder {
 
@@ -232,6 +273,9 @@ public class ConnectorConfig {
     private Duration sqlDataStreamTimeout = Duration.ofHours(2);
     private Duration resourceExhaustedCooldownPeriod = DEFAULT_RESOURCE_EXHAUSTED_COOLDOWN_PERIOD;
     private SecurityProviderLibrary securityProviderLibrary = DEFAULT_SECURITY_PROVIDER_LIBRARY;
+    private Boolean enableBuiltInMetrics;
+    private String applicationName;
+    private ComputePlatform computePlatform;
 
     /** Chained setter for TargetPrinciple field. */
     public Builder withTargetPrincipal(String targetPrincipal) {
@@ -342,6 +386,24 @@ public class ConnectorConfig {
       return this;
     }
 
+    /** Enables or disables built-in client metrics export (null restores default behavior). */
+    public Builder withEnableBuiltInMetrics(Boolean enableBuiltInMetrics) {
+      this.enableBuiltInMetrics = enableBuiltInMetrics;
+      return this;
+    }
+
+    /** Sets the {@code application_name} label reported in built-in client metrics. */
+    public Builder withApplicationName(String applicationName) {
+      this.applicationName = applicationName;
+      return this;
+    }
+
+    /** Overrides the auto-detected {@code compute_platform} label in built-in client metrics. */
+    public Builder withComputePlatform(ComputePlatform computePlatform) {
+      this.computePlatform = computePlatform;
+      return this;
+    }
+
     /** Builds a new instance of {@code ConnectionConfig}. */
     public ConnectorConfig build() {
       // validate only one GoogleCredentials configuration field set
@@ -385,7 +447,10 @@ public class ConnectorConfig {
           resolvedSqlDataEndpoint,
           sqlDataStreamTimeout,
           resourceExhaustedCooldownPeriod,
-          securityProviderLibrary);
+          securityProviderLibrary,
+          enableBuiltInMetrics,
+          applicationName,
+          computePlatform);
     }
 
     static String resolveSqlDataEndpoint(
