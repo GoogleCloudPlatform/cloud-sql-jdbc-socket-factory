@@ -43,6 +43,7 @@ import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.metrics.data.MetricDataType;
 import io.opentelemetry.sdk.metrics.data.SumData;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -51,8 +52,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -74,6 +77,10 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
     permanentErrorWarned.set(false);
   }
 
+  static void resetWarnSinkForTests() {
+    warnSink = logger::warn;
+  }
+
   private final String projectId;
   private final String projectName;
   private final MetricServiceClient client;
@@ -82,12 +89,14 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
   private final long permanentMaxBackoffMs;
   private final long transientInitialBackoffMs;
   private final long transientMaxBackoffMs;
+  private final LongSupplier nanoTimeSupplier;
 
   private final Object stateLock = new Object();
   private boolean exportedOnce = false;
   private String lastErr = "";
   private long backoffMs = 0L;
   private boolean permanent = false;
+  private boolean suspended = false;
   private long suspendedUntilNanos = 0L;
 
   ServiceTimeSeriesExporter(String projectId, MetricServiceClient client, String principal) {
@@ -98,7 +107,8 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
         TelemetryConstants.PERMANENT_EXPORT_ERROR_INITIAL_BACKOFF_MS,
         TelemetryConstants.PERMANENT_EXPORT_ERROR_MAX_BACKOFF_MS,
         TelemetryConstants.TRANSIENT_EXPORT_ERROR_INITIAL_BACKOFF_MS,
-        TelemetryConstants.TRANSIENT_EXPORT_ERROR_MAX_BACKOFF_MS);
+        TelemetryConstants.TRANSIENT_EXPORT_ERROR_MAX_BACKOFF_MS,
+        System::nanoTime);
   }
 
   ServiceTimeSeriesExporter(
@@ -109,6 +119,26 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
       long permanentMaxBackoffMs,
       long transientInitialBackoffMs,
       long transientMaxBackoffMs) {
+    this(
+        projectId,
+        client,
+        principal,
+        permanentInitialBackoffMs,
+        permanentMaxBackoffMs,
+        transientInitialBackoffMs,
+        transientMaxBackoffMs,
+        System::nanoTime);
+  }
+
+  ServiceTimeSeriesExporter(
+      String projectId,
+      MetricServiceClient client,
+      String principal,
+      long permanentInitialBackoffMs,
+      long permanentMaxBackoffMs,
+      long transientInitialBackoffMs,
+      long transientMaxBackoffMs,
+      LongSupplier nanoTimeSupplier) {
     this.projectId = projectId;
     this.projectName = ProjectName.of(projectId).toString();
     this.client = client;
@@ -117,13 +147,17 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
     this.permanentMaxBackoffMs = permanentMaxBackoffMs;
     this.transientInitialBackoffMs = transientInitialBackoffMs;
     this.transientMaxBackoffMs = transientMaxBackoffMs;
+    this.nanoTimeSupplier = nanoTimeSupplier == null ? System::nanoTime : nanoTimeSupplier;
   }
 
   @Override
   public CompletableResultCode export(Collection<MetricData> metrics) {
     synchronized (stateLock) {
-      if (System.nanoTime() < suspendedUntilNanos) {
-        return CompletableResultCode.ofSuccess();
+      if (suspended) {
+        if (nanoTimeSupplier.getAsLong() - suspendedUntilNanos < 0L) {
+          return CompletableResultCode.ofSuccess();
+        }
+        suspended = false;
       }
     }
     List<TimeSeries> series = toTimeSeries(metrics);
@@ -159,13 +193,20 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
         lastErr = "";
       }
       backoffMs = 0L;
+      suspended = false;
     }
   }
 
   void handleExportError(Throwable err) {
     List<Throwable> chain = TelemetryConstants.collectChain(err);
+    for (Throwable t : chain) {
+      if (t instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
     Status.Code grpcCode = TelemetryConstants.extractGrpcCode(chain);
-    if (grpcCode == Status.Code.CANCELLED || err instanceof InterruptedException) {
+    if (grpcCode == Status.Code.CANCELLED) {
       return;
     }
     String errStr = TelemetryConstants.singleLine(err);
@@ -178,9 +219,17 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
       return;
     }
 
+    boolean hasTimeoutCause = false;
+    for (Throwable t : chain) {
+      if (t instanceof SocketTimeoutException || t instanceof TimeoutException) {
+        hasTimeoutCause = true;
+        break;
+      }
+    }
     boolean isDeadline = grpcCode == Status.Code.DEADLINE_EXCEEDED;
     boolean isPermanent =
         !isDeadline
+            && !(grpcCode == Status.Code.UNAUTHENTICATED && hasTimeoutCause)
             && (grpcCode == Status.Code.PERMISSION_DENIED
                 || grpcCode == Status.Code.UNAUTHENTICATED
                 || grpcCode == Status.Code.NOT_FOUND
@@ -197,8 +246,9 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
       }
       this.backoffMs = nextBackoff(this.backoffMs, initial, maxBackoff);
       appliedBackoffMs = this.backoffMs;
+      this.suspended = true;
       this.suspendedUntilNanos =
-          System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(jitter(backoffMs));
+          nanoTimeSupplier.getAsLong() + TimeUnit.MILLISECONDS.toNanos(jitter(backoffMs));
       shouldDebugLog = !errStr.equals(this.lastErr);
       if (shouldDebugLog) {
         this.lastErr = errStr;
@@ -437,13 +487,13 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
   }
 
   private static TimeInterval cumulativeInterval(long startEpochNanos, long endEpochNanos) {
-    long effectiveStart = startEpochNanos;
-    if (effectiveStart / 1_000_000L >= endEpochNanos / 1_000_000L) {
-      effectiveStart = endEpochNanos - 1_000_000L;
+    long effectiveEnd = endEpochNanos;
+    if (startEpochNanos / 1_000_000L >= effectiveEnd / 1_000_000L) {
+      effectiveEnd = startEpochNanos + 1_000_000L;
     }
     return TimeInterval.newBuilder()
-        .setStartTime(toTimestamp(effectiveStart))
-        .setEndTime(toTimestamp(endEpochNanos))
+        .setStartTime(toTimestamp(startEpochNanos))
+        .setEndTime(toTimestamp(effectiveEnd))
         .build();
   }
 

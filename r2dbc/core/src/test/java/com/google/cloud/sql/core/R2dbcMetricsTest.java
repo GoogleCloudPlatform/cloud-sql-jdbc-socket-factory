@@ -53,7 +53,7 @@ public class R2dbcMetricsTest extends CloudSqlCoreTestingBase {
   private ListeningScheduledExecutorService defaultExecutor;
   private InternalConnectorRegistry registry;
 
-  private static final class RecordingMetricRecorder implements MetricRecorder {
+  private static class RecordingMetricRecorder implements MetricRecorder {
     final AtomicInteger openGauge = new AtomicInteger();
     final List<MetricAttributes> openCounts = new CopyOnWriteArrayList<>();
     final List<MetricAttributes> closedCounts = new CopyOnWriteArrayList<>();
@@ -92,8 +92,9 @@ public class R2dbcMetricsTest extends CloudSqlCoreTestingBase {
     }
 
     @Override
-    public void setDatabaseEngine(String databaseEngineType) {
+    public MetricRecorder withDatabaseEngine(String databaseEngineType) {
       this.engine = databaseEngineType;
+      return this;
     }
 
     @Override
@@ -204,6 +205,129 @@ public class R2dbcMetricsTest extends CloudSqlCoreTestingBase {
   }
 
   @Test
+  public void testR2dbcDiscardAndSyncCloseFailureDoNotLeakOpenConnections() {
+    ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withCloudSqlInstance(TEST_INSTANCE)
+            .withIpTypes("PUBLIC")
+            .withConnectorConfig(connectorConfig)
+            .build();
+
+    RecordingMetricRecorder recorder = new RecordingMetricRecorder();
+    registry
+        .getConnector(config)
+        .getTelemetryManager()
+        .setRecorderForTests(new CloudSqlInstanceName(TEST_INSTANCE), recorder);
+
+    // 1. Synchronous throw from delegate.close() still runs onClose and decrements
+    // open_connections.
+    Connection throwingCloseConn =
+        new StubR2dbcConnection() {
+          @Override
+          public Publisher<Void> close() {
+            throw new IllegalStateException("sync close error");
+          }
+        };
+    CloudSqlConnectionFactory syncThrowFactory =
+        new CloudSqlConnectionFactory(
+            config,
+            () -> stubProvider(Mono.just(throwingCloseConn)),
+            ConnectionFactoryOptions.builder(),
+            () -> registry);
+    Connection opened = Mono.from(syncThrowFactory.create()).block();
+    assertThat(recorder.openGauge.get()).isEqualTo(1);
+    assertThrows(IllegalStateException.class, opened::close);
+    assertThat(recorder.openGauge.get()).isEqualTo(0);
+    assertThat(recorder.closedCounts).hasSize(1);
+
+    // 2. Reactive cancellation before emission does not leak open_connections even if sink emits.
+    reactor.core.publisher.Sinks.One<Connection> pendingSink = reactor.core.publisher.Sinks.one();
+    CloudSqlConnectionFactory cancelFactory =
+        new CloudSqlConnectionFactory(
+            config,
+            () -> stubProvider(pendingSink.asMono()),
+            ConnectionFactoryOptions.builder(),
+            () -> registry);
+    reactor.core.Disposable sub = Mono.from(cancelFactory.create()).subscribe();
+    sub.dispose();
+    pendingSink.tryEmitValue(new StubR2dbcConnection());
+    assertThat(recorder.openGauge.get()).isEqualTo(0);
+
+    // 3. Cancellation racing with connection open closes delegate and decrements open_connections.
+    AtomicInteger delegateCloses = new AtomicInteger();
+    Connection racingConn =
+        new StubR2dbcConnection() {
+          @Override
+          public Publisher<Void> close() {
+            delegateCloses.incrementAndGet();
+            return Mono.empty();
+          }
+        };
+    java.util.concurrent.atomic.AtomicReference<reactor.core.Disposable> subRef =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    RecordingMetricRecorder racingRecorder =
+        new RecordingMetricRecorder() {
+          @Override
+          public void recordOpenConnection(MetricAttributes attrs) {
+            super.recordOpenConnection(attrs);
+            // Simulate downstream timeout/cancel firing concurrently while open is being recorded.
+            reactor.core.Disposable active = subRef.get();
+            if (active != null) {
+              active.dispose();
+            }
+          }
+        };
+    registry
+        .getConnector(config)
+        .getTelemetryManager()
+        .setRecorderForTests(new CloudSqlInstanceName(TEST_INSTANCE), racingRecorder);
+    reactor.core.publisher.Sinks.One<Connection> racingSink = reactor.core.publisher.Sinks.one();
+    CloudSqlConnectionFactory racingFactory =
+        new CloudSqlConnectionFactory(
+            config,
+            () -> stubProvider(racingSink.asMono()),
+            ConnectionFactoryOptions.builder(),
+            () -> registry);
+    subRef.set(Mono.from(racingFactory.create()).subscribe());
+    racingSink.tryEmitValue(racingConn);
+    assertThat(delegateCloses.get()).isEqualTo(1);
+    assertThat(racingRecorder.openGauge.get()).isEqualTo(0);
+    assertThat(racingRecorder.closedCounts).hasSize(1);
+
+    // 4. Synchronous throw from delegate provider inside Mono.defer is recorded as dial failure.
+    registry
+        .getConnector(config)
+        .getTelemetryManager()
+        .setRecorderForTests(new CloudSqlInstanceName(TEST_INSTANCE), recorder);
+    ConnectionFactoryProvider syncFailingProvider =
+        new ConnectionFactoryProvider() {
+          @Override
+          public ConnectionFactory create(ConnectionFactoryOptions connectionFactoryOptions) {
+            throw new IllegalArgumentException("bad r2dbc option");
+          }
+
+          @Override
+          public boolean supports(ConnectionFactoryOptions connectionFactoryOptions) {
+            return true;
+          }
+
+          @Override
+          public String getDriver() {
+            return "stub";
+          }
+        };
+    CloudSqlConnectionFactory syncFailFactory =
+        new CloudSqlConnectionFactory(
+            config, () -> syncFailingProvider, ConnectionFactoryOptions.builder(), () -> registry);
+    int prevOpenCounts = recorder.openCounts.size();
+    assertThrows(IllegalArgumentException.class, () -> Mono.from(syncFailFactory.create()).block());
+    assertThat(recorder.openCounts).hasSize(prevOpenCounts + 1);
+    assertThat(recorder.openCounts.get(prevOpenCounts).getAttemptStatus()).isEqualTo("user_error");
+    assertThat(recorder.openGauge.get()).isEqualTo(0);
+  }
+
+  @Test
   public void testR2dbcMetricsOptionParsingRejectsInvalidValues() {
     assertThat(
             GcpConnectionFactoryProvider.parseBooleanOption(
@@ -260,7 +384,7 @@ public class R2dbcMetricsTest extends CloudSqlCoreTestingBase {
     };
   }
 
-  private static final class StubR2dbcConnection implements Connection {
+  private static class StubR2dbcConnection implements Connection {
     @Override
     public Publisher<Void> beginTransaction() {
       return Mono.empty();

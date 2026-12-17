@@ -37,18 +37,22 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import javax.net.ssl.HandshakeCompletedListener;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSocket;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * A plain {@link Socket} wrapper that records connection open/close and lifetime metrics exactly
+ * An {@link SSLSocket} wrapper that records connection open/close and lifetime metrics exactly
  * once, including via a {@link PhantomReference} {@link Tracker} if the caller drops the socket
  * without explicitly closing it.
  */
-final class InstrumentedSocket extends Socket {
+final class InstrumentedSocket extends SSLSocket {
   private static final Logger logger = LoggerFactory.getLogger(InstrumentedSocket.class);
 
-  private final Socket delegate;
+  private final SSLSocket delegate;
   private final Tracker tracker;
   private final Bookkeeping bookkeeping;
   private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -56,7 +60,7 @@ final class InstrumentedSocket extends Socket {
   private OutputStream outputStream;
 
   InstrumentedSocket(
-      Socket delegate,
+      SSLSocket delegate,
       MetricRecorder metricRecorder,
       MetricAttributes attrs,
       long openTimeNanos,
@@ -295,6 +299,111 @@ final class InstrumentedSocket extends Socket {
     return delegate.toString();
   }
 
+  @Override
+  public String[] getSupportedCipherSuites() {
+    return delegate.getSupportedCipherSuites();
+  }
+
+  @Override
+  public String[] getEnabledCipherSuites() {
+    return delegate.getEnabledCipherSuites();
+  }
+
+  @Override
+  public void setEnabledCipherSuites(String[] suites) {
+    delegate.setEnabledCipherSuites(suites);
+  }
+
+  @Override
+  public String[] getSupportedProtocols() {
+    return delegate.getSupportedProtocols();
+  }
+
+  @Override
+  public String[] getEnabledProtocols() {
+    return delegate.getEnabledProtocols();
+  }
+
+  @Override
+  public void setEnabledProtocols(String[] protocols) {
+    delegate.setEnabledProtocols(protocols);
+  }
+
+  @Override
+  public SSLSession getSession() {
+    return delegate.getSession();
+  }
+
+  @Override
+  public SSLSession getHandshakeSession() {
+    return delegate.getHandshakeSession();
+  }
+
+  @Override
+  public void addHandshakeCompletedListener(HandshakeCompletedListener listener) {
+    delegate.addHandshakeCompletedListener(listener);
+  }
+
+  @Override
+  public void removeHandshakeCompletedListener(HandshakeCompletedListener listener) {
+    delegate.removeHandshakeCompletedListener(listener);
+  }
+
+  @Override
+  public void startHandshake() throws IOException {
+    delegate.startHandshake();
+  }
+
+  @Override
+  public void setUseClientMode(boolean mode) {
+    delegate.setUseClientMode(mode);
+  }
+
+  @Override
+  public boolean getUseClientMode() {
+    return delegate.getUseClientMode();
+  }
+
+  @Override
+  public void setNeedClientAuth(boolean need) {
+    delegate.setNeedClientAuth(need);
+  }
+
+  @Override
+  public boolean getNeedClientAuth() {
+    return delegate.getNeedClientAuth();
+  }
+
+  @Override
+  public void setWantClientAuth(boolean want) {
+    delegate.setWantClientAuth(want);
+  }
+
+  @Override
+  public boolean getWantClientAuth() {
+    return delegate.getWantClientAuth();
+  }
+
+  @Override
+  public void setEnableSessionCreation(boolean flag) {
+    delegate.setEnableSessionCreation(flag);
+  }
+
+  @Override
+  public boolean getEnableSessionCreation() {
+    return delegate.getEnableSessionCreation();
+  }
+
+  @Override
+  public SSLParameters getSSLParameters() {
+    return delegate.getSSLParameters();
+  }
+
+  @Override
+  public void setSSLParameters(SSLParameters params) {
+    delegate.setSSLParameters(params);
+  }
+
   private static final Method SET_OPTION =
       socketMethod("setOption", SocketOption.class, Object.class);
   private static final Method GET_OPTION = socketMethod("getOption", SocketOption.class);
@@ -369,22 +478,43 @@ final class InstrumentedSocket extends Socket {
     }
   }
 
-  /** Tracks open {@link InstrumentedSocket} instances and reaps GC'd unclosed sockets. */
+  /**
+   * Tracks open sockets and reaps GC'd unclosed sockets so {@code open_connections} never leaks.
+   */
   static final class Tracker {
     static final long REAP_INTERVAL_MILLIS = TimeUnit.SECONDS.toMillis(5);
 
     private final Set<Bookkeeping> open = ConcurrentHashMap.newKeySet();
-    private final ReferenceQueue<InstrumentedSocket> abandoned = new ReferenceQueue<>();
+    private final ReferenceQueue<Object> abandoned = new ReferenceQueue<>();
 
     Bookkeeping register(
-        InstrumentedSocket socket,
+        Object referent,
         MetricRecorder metricRecorder,
         MetricAttributes attrs,
         long openTimeNanos) {
-      Bookkeeping registered =
-          new Bookkeeping(socket, abandoned, metricRecorder, attrs, openTimeNanos);
+      return register(
+          referent,
+          () -> {
+            double durationSec =
+                Math.max(0.0, (System.nanoTime() - openTimeNanos) / 1_000_000_000.0);
+            metricRecorder.recordClosedConnection(attrs);
+            metricRecorder.recordClosedConnectionCount(attrs);
+            metricRecorder.recordConnectionDuration(attrs, durationSec);
+          });
+    }
+
+    Bookkeeping register(Object referent, Runnable onClose) {
+      Bookkeeping registered = new Bookkeeping(referent, abandoned, onClose);
       open.add(registered);
       return registered;
+    }
+
+    void cancel(Bookkeeping bookkeeping) {
+      if (bookkeeping == null) {
+        return;
+      }
+      open.remove(bookkeeping);
+      bookkeeping.clear();
     }
 
     void unregister(Bookkeeping bookkeeping) {
@@ -392,52 +522,45 @@ final class InstrumentedSocket extends Socket {
       bookkeeping.clear();
       try {
         bookkeeping.recordClose();
-      } catch (RuntimeException e) {
+      } catch (Throwable e) {
         logger.debug("Failed to report the close of a connection.", e);
       }
     }
 
     void tick() {
-      Reference<? extends InstrumentedSocket> collected;
-      while ((collected = abandoned.poll()) != null) {
-        Bookkeeping bookkeeping = (Bookkeeping) collected;
-        open.remove(bookkeeping);
-        logger.debug("A connection was garbage collected without being closed.");
-        try {
-          bookkeeping.recordClose();
-        } catch (RuntimeException e) {
-          logger.debug("Failed to report the close of an abandoned connection.", e);
+      try {
+        Reference<?> collected;
+        while ((collected = abandoned.poll()) != null) {
+          Bookkeeping bookkeeping = (Bookkeeping) collected;
+          open.remove(bookkeeping);
+          bookkeeping.clear();
+          logger.debug("A connection was garbage collected without being closed.");
+          try {
+            bookkeeping.recordClose();
+          } catch (Throwable e) {
+            logger.debug("Failed to report the close of an abandoned connection.", e);
+          }
         }
+      } catch (Throwable e) {
+        logger.debug("Unexpected error while reaping abandoned connections.", e);
       }
     }
   }
 
-  static final class Bookkeeping extends PhantomReference<InstrumentedSocket> {
-    private final MetricRecorder metricRecorder;
-    private final MetricAttributes attrs;
-    private final long openTimeNanos;
+  static final class Bookkeeping extends PhantomReference<Object> {
+    private final Runnable onClose;
     private final AtomicBoolean recorded = new AtomicBoolean(false);
 
-    Bookkeeping(
-        InstrumentedSocket socket,
-        ReferenceQueue<? super InstrumentedSocket> queue,
-        MetricRecorder metricRecorder,
-        MetricAttributes attrs,
-        long openTimeNanos) {
-      super(socket, queue);
-      this.metricRecorder = metricRecorder;
-      this.attrs = attrs;
-      this.openTimeNanos = openTimeNanos;
+    Bookkeeping(Object referent, ReferenceQueue<? super Object> queue, Runnable onClose) {
+      super(referent, queue);
+      this.onClose = onClose;
     }
 
     void recordClose() {
       if (!recorded.compareAndSet(false, true)) {
         return;
       }
-      double durationSec = Math.max(0.0, (System.nanoTime() - openTimeNanos) / 1_000_000_000.0);
-      metricRecorder.recordClosedConnection(attrs);
-      metricRecorder.recordClosedConnectionCount(attrs);
-      metricRecorder.recordConnectionDuration(attrs, durationSec);
+      onClose.run();
     }
   }
 }

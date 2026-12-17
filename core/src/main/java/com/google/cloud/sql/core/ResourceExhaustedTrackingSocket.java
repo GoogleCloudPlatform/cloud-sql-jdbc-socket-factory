@@ -73,6 +73,14 @@ class ResourceExhaustedTrackingSocket extends Socket {
   public void close() throws IOException {
     try {
       socket.close();
+    } catch (IOException e) {
+      if (isResourceExhausted(e)) {
+        onResourceExhausted.accept(e);
+      }
+      if (!firstReadDone && onInitialError != null) {
+        onInitialError.accept(e);
+      }
+      throw e;
     } finally {
       if (onClose != null) {
         onClose.run();
@@ -247,17 +255,7 @@ class ResourceExhaustedTrackingSocket extends Socket {
 
     @Override
     public void close() throws IOException {
-      try {
-        ResourceExhaustedTrackingSocket.this.close();
-      } catch (IOException e) {
-        if (isResourceExhausted(e)) {
-          onResourceExhausted.accept(e);
-        }
-        if (!firstReadDone && onInitialError != null) {
-          onInitialError.accept(e);
-        }
-        throw e;
-      }
+      ResourceExhaustedTrackingSocket.this.close();
     }
   }
 

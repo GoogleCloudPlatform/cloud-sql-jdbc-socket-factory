@@ -59,7 +59,9 @@ public class MetricsIntegrationTests {
     if (connName == null || connName.isEmpty()) {
       connName = System.getenv("MYSQL_CONNECTION_NAME");
     }
-    assumeTrue("POSTGRES_CONNECTION_NAME or MYSQL_CONNECTION_NAME must be set", connName != null);
+    assumeTrue(
+        "POSTGRES_CONNECTION_NAME or MYSQL_CONNECTION_NAME must be set",
+        connName != null && !connName.isEmpty());
 
     CloudSqlInstanceName instanceName = new CloudSqlInstanceName(connName);
     String appName = "java-e2e-" + UUID.randomUUID().toString().substring(0, 8);
@@ -69,6 +71,7 @@ public class MetricsIntegrationTests {
         new ConnectorConfig.Builder()
             .withEnableBuiltInMetrics(true)
             .withApplicationName(appName)
+            .withAdminQuotaProject(instanceName.getProjectId())
             .build();
     ConnectionConfig config =
         new ConnectionConfig.Builder()
@@ -82,7 +85,7 @@ public class MetricsIntegrationTests {
       Thread.sleep(250);
       socket.close();
     } finally {
-      InternalConnectorRegistry.shutdownInstance();
+      InternalConnectorRegistry.resetInstance();
     }
 
     MetricServiceSettings settings =

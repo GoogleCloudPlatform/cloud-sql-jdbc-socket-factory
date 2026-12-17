@@ -16,12 +16,15 @@
 
 package com.google.cloud.sql.core;
 
+import com.google.api.client.auth.oauth2.TokenResponseException;
 import com.google.api.client.googleapis.json.GoogleJsonError;
 import com.google.api.client.googleapis.json.GoogleJsonResponseException;
 import com.google.api.client.http.HttpResponseException;
 import com.google.api.gax.rpc.ApiException;
 import com.google.api.gax.rpc.StatusCode;
+import com.google.auth.oauth2.ComputeEngineCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
+import com.google.auth.oauth2.ImpersonatedCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.cloud.sql.AuthType;
 import com.google.cloud.sql.ComputePlatform;
@@ -29,9 +32,10 @@ import com.google.cloud.sql.IpType;
 import io.grpc.Status;
 import io.grpc.StatusException;
 import io.grpc.StatusRuntimeException;
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.Proxy;
 import java.net.URI;
 import java.net.URL;
 import java.net.UnknownHostException;
@@ -136,7 +140,9 @@ final class TelemetryConstants {
 
   static final long DEFAULT_EXPORT_INTERVAL_MS = TimeUnit.SECONDS.toMillis(60);
   static final long SHUTDOWN_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(3);
+  static final long EXPORT_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(15);
   static final int METADATA_TIMEOUT_MS = 2000;
+  static final int MAX_METADATA_RESPONSE_BYTES = 4096;
   static final int MAX_BATCH_WRITE = 200;
   static final int MAX_INBOUND_METADATA_SIZE = 16 * 1024;
 
@@ -231,17 +237,29 @@ final class TelemetryConstants {
     HttpURLConnection conn = null;
     try {
       URL url = new URL(urlStr);
-      conn = (HttpURLConnection) url.openConnection();
+      conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+      conn.setInstanceFollowRedirects(false);
       conn.setConnectTimeout(METADATA_TIMEOUT_MS);
       conn.setReadTimeout(METADATA_TIMEOUT_MS);
       conn.setRequestProperty("Metadata-Flavor", "Google");
       if (conn.getResponseCode() == 200
           && "Google".equals(conn.getHeaderField("Metadata-Flavor"))) {
-        try (BufferedReader reader =
-            new BufferedReader(
-                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-          String line = reader.readLine();
-          return line == null ? null : line.trim();
+        try (InputStream in = conn.getInputStream()) {
+          ByteArrayOutputStream out = new ByteArrayOutputStream();
+          byte[] buf = new byte[512];
+          int remaining = MAX_METADATA_RESPONSE_BYTES;
+          int n;
+          while (remaining > 0 && (n = in.read(buf, 0, Math.min(buf.length, remaining))) != -1) {
+            out.write(buf, 0, n);
+            remaining -= n;
+          }
+          String body = new String(out.toByteArray(), StandardCharsets.UTF_8);
+          int newline = body.indexOf('\n');
+          if (newline >= 0) {
+            body = body.substring(0, newline);
+          }
+          String trimmed = body.trim();
+          return trimmed.isEmpty() ? null : trimmed;
         }
       }
     } catch (Exception ignored) {
@@ -255,11 +273,15 @@ final class TelemetryConstants {
   }
 
   static String parseClientRegionFromZone(String zoneText) {
-    if (zoneText == null || zoneText.trim().isEmpty()) {
+    if (zoneText == null) {
       return UNKNOWN_VALUE;
     }
-    int slash = zoneText.lastIndexOf('/');
-    String zone = slash >= 0 ? zoneText.substring(slash + 1) : zoneText;
+    String trimmed = zoneText.trim();
+    if (trimmed.isEmpty()) {
+      return UNKNOWN_VALUE;
+    }
+    int slash = trimmed.lastIndexOf('/');
+    String zone = slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
     int dash = zone.lastIndexOf('-');
     if (dash > 0) {
       return zone.substring(0, dash).toLowerCase(Locale.ROOT);
@@ -286,7 +308,8 @@ final class TelemetryConstants {
     return UNKNOWN_VALUE;
   }
 
-  static String detectPrincipal(GoogleCredentials creds, Function<String, String> metadataFetcher) {
+  static String detectPrincipal(
+      GoogleCredentials creds, Function<String, String> metadataFetcher, boolean onGce) {
     try {
       if (creds instanceof ServiceAccountCredentials) {
         String email = ((ServiceAccountCredentials) creds).getClientEmail();
@@ -294,7 +317,13 @@ final class TelemetryConstants {
           return email;
         }
       }
-      if (metadataFetcher != null) {
+      if (creds instanceof ImpersonatedCredentials) {
+        String account = ((ImpersonatedCredentials) creds).getAccount();
+        if (isNonEmpty(account)) {
+          return account;
+        }
+      }
+      if (onGce && creds instanceof ComputeEngineCredentials && metadataFetcher != null) {
         String metaEmail = metadataFetcher.apply(METADATA_EMAIL_URL);
         if (isNonEmpty(metaEmail)) {
           return metaEmail;
@@ -361,7 +390,7 @@ final class TelemetryConstants {
       }
     }
 
-    // 3. Google HTTP API errors.
+    // 3. Google HTTP API & OAuth token errors.
     for (Throwable t : chain) {
       if (t instanceof GoogleJsonResponseException) {
         GoogleJsonResponseException gjre = (GoogleJsonResponseException) t;
@@ -371,6 +400,8 @@ final class TelemetryConstants {
         if (gjre.getStatusCode() == 401 || gjre.getStatusCode() == 403) {
           return new ClassifiedError(PART_CLIENT_TO_PROXY, STATUS_AUTH_ERROR);
         }
+      } else if (t instanceof TokenResponseException) {
+        return new ClassifiedError(PART_CLIENT_TO_PROXY, STATUS_AUTH_ERROR);
       } else if (t instanceof HttpResponseException) {
         int code = ((HttpResponseException) t).getStatusCode();
         if (code == 429) {
@@ -382,26 +413,53 @@ final class TelemetryConstants {
       }
     }
 
-    // 4. Config / validation errors.
-    for (Throwable t : chain) {
-      if (t instanceof IllegalArgumentException || t instanceof IllegalStateException) {
-        return new ClassifiedError(PART_CLIENT_TO_PROXY, STATUS_USER_ERROR);
-      }
-    }
-
-    // 5. DNS lookup errors.
+    // 4. DNS lookup errors (checked before IllegalArgumentException/IllegalStateException because
+    //    DnsInstanceConnectionNameResolver wraps NameNotFoundException in
+    // IllegalArgumentException).
     for (Throwable t : chain) {
       if (t instanceof UnknownHostException || t instanceof NamingException) {
         return new ClassifiedError(PART_CLIENT_TO_PROXY, STATUS_DNS_LOOKUP_ERROR);
       }
     }
 
-    // 6. Refresh errors.
+    // 5. Credential / IAM token-refresh errors (checked before IllegalStateException user errors
+    //    because DefaultAccessTokenSupplier throws IllegalStateException on token failures).
+    for (Throwable t : chain) {
+      if (isTokenRefreshAuthError(t)) {
+        return new ClassifiedError(PART_CLIENT_TO_PROXY, STATUS_AUTH_ERROR);
+      }
+    }
+
+    // 6. Config / validation errors.
+    for (Throwable t : chain) {
+      if (t instanceof IllegalArgumentException || t instanceof IllegalStateException) {
+        return new ClassifiedError(PART_CLIENT_TO_PROXY, STATUS_USER_ERROR);
+      }
+    }
+
+    // 7. Refresh errors.
     if (isRefresh) {
       return new ClassifiedError(PART_CLIENT_TO_PROXY, STATUS_REFRESH_FAILED_ERROR);
     }
 
     return new ClassifiedError(UNKNOWN_VALUE, STATUS_UNKNOWN_ERROR);
+  }
+
+  private static boolean isTokenRefreshAuthError(Throwable t) {
+    String className = t.getClass().getName();
+    if ("com.google.auth.oauth2.OAuthException".equals(className)
+        || "com.google.auth.oauth2.GoogleAuthException".equals(className)) {
+      return true;
+    }
+    if (t instanceof IllegalStateException && t.getMessage() != null) {
+      String msg = t.getMessage().toLowerCase(Locale.ROOT);
+      return msg.contains("error refreshing credentials")
+          || msg.contains("error refreshing downscoped credentials")
+          || msg.contains("access token has length of zero")
+          || msg.contains("downscoped access token has length of zero")
+          || msg.contains("access token expiration time is in the past");
+    }
+    return false;
   }
 
   private static boolean isGoogleJsonRateLimit(GoogleJsonError details) {
@@ -439,7 +497,8 @@ final class TelemetryConstants {
         return ((StatusException) t).getStatus().getCode();
       }
       if (t instanceof ApiException) {
-        StatusCode.Code gaxCode = ((ApiException) t).getStatusCode().getCode();
+        StatusCode statusCode = ((ApiException) t).getStatusCode();
+        StatusCode.Code gaxCode = statusCode != null ? statusCode.getCode() : null;
         if (gaxCode != null) {
           try {
             return Status.Code.valueOf(gaxCode.name());

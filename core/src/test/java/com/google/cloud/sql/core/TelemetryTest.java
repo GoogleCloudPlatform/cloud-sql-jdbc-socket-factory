@@ -30,10 +30,15 @@ import com.google.api.gax.grpc.GrpcTransportChannel;
 import com.google.api.gax.rpc.ApiExceptionFactory;
 import com.google.api.gax.rpc.ErrorDetails;
 import com.google.api.gax.rpc.FixedTransportChannelProvider;
+import com.google.auth.oauth2.AccessToken;
+import com.google.auth.oauth2.ComputeEngineCredentials;
+import com.google.auth.oauth2.GoogleCredentials;
+import com.google.auth.oauth2.ImpersonatedCredentials;
 import com.google.cloud.monitoring.v3.MetricServiceClient;
 import com.google.cloud.monitoring.v3.MetricServiceSettings;
 import com.google.cloud.sql.AuthType;
 import com.google.cloud.sql.ComputePlatform;
+import com.google.cloud.sql.ConnectorConfig;
 import com.google.cloud.sql.IpType;
 import com.google.monitoring.v3.CreateTimeSeriesRequest;
 import com.google.monitoring.v3.MetricServiceGrpc;
@@ -48,8 +53,15 @@ import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
 import io.grpc.testing.GrpcCleanupRule;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.sdk.metrics.data.MetricData;
+import io.opentelemetry.sdk.metrics.internal.data.ImmutableLongPointData;
+import io.opentelemetry.sdk.metrics.internal.data.ImmutableMetricData;
+import io.opentelemetry.sdk.metrics.internal.data.ImmutableSumData;
+import io.opentelemetry.sdk.resources.Resource;
 import java.io.IOException;
-import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -60,9 +72,14 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.naming.NameNotFoundException;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -121,8 +138,10 @@ public class TelemetryTest {
 
   @After
   public void tearDown() {
-    ServiceTimeSeriesExporter.warnSink = msg -> {};
+    ServiceTimeSeriesExporter.resetWarnSinkForTests();
     ServiceTimeSeriesExporter.resetPermanentErrorWarningForTests();
+    TelemetryManager.clientFactoryOverride = null;
+    TelemetryManager.metadataFetcherOverride = null;
     if (metricClient != null) {
       metricClient.close();
     }
@@ -191,6 +210,9 @@ public class TelemetryTest {
     assertThat(TelemetryConstants.detectDatabaseEngineType(null)).isEqualTo("unknown");
 
     assertThat(TelemetryConstants.parseClientRegionFromZone("projects/123/zones/us-central1-a"))
+        .isEqualTo("us-central1");
+    assertThat(
+            TelemetryConstants.parseClientRegionFromZone("  projects/123/zones/us-central1-a \n"))
         .isEqualTo("us-central1");
     assertThat(TelemetryConstants.parseClientRegionFromZone("europe-west4-b"))
         .isEqualTo("europe-west4");
@@ -273,6 +295,22 @@ public class TelemetryTest {
         TelemetryConstants.classifyDialError(new IllegalArgumentException("bad"), true),
         TelemetryConstants.PART_CLIENT_TO_PROXY,
         TelemetryConstants.STATUS_USER_ERROR);
+    assertClassified(
+        TelemetryConstants.classifyDialError(
+            new IllegalArgumentException("DNS TXT lookup failed", new NameNotFoundException("nx")),
+            true),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_DNS_LOOKUP_ERROR);
+    assertClassified(
+        TelemetryConstants.classifyDialError(
+            new IllegalStateException("Error refreshing credentials com.example.Creds"), true),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_AUTH_ERROR);
+    assertClassified(
+        TelemetryConstants.classifyDialError(
+            new IllegalStateException("Access Token has length of zero"), true),
+        TelemetryConstants.PART_CLIENT_TO_PROXY,
+        TelemetryConstants.STATUS_AUTH_ERROR);
     assertClassified(
         TelemetryConstants.classifyDialError(new UnknownHostException("no-host"), true),
         TelemetryConstants.PART_CLIENT_TO_PROXY,
@@ -558,7 +596,9 @@ public class TelemetryTest {
           public void recordOpenConnectionCount(MetricAttributes attrs) {}
 
           @Override
-          public void setDatabaseEngine(String databaseEngineType) {}
+          public MetricRecorder withDatabaseEngine(String databaseEngineType) {
+            return this;
+          }
 
           @Override
           public String getDatabaseEngine() {
@@ -566,7 +606,8 @@ public class TelemetryTest {
           }
         };
     InstrumentedSocket.Tracker tracker = new InstrumentedSocket.Tracker();
-    Socket delegate = new Socket();
+    SSLSocket delegate = (SSLSocket) SSLSocketFactory.getDefault().createSocket();
+    delegate.setUseClientMode(true);
     InstrumentedSocket wrapped =
         new InstrumentedSocket(
             delegate,
@@ -575,11 +616,198 @@ public class TelemetryTest {
             System.nanoTime(),
             tracker);
 
+    assertThat(wrapped).isInstanceOf(SSLSocket.class);
+    assertThat(wrapped.getUseClientMode()).isTrue();
+    SSLParameters params = wrapped.getSSLParameters();
+    assertThat(params).isNotNull();
+    wrapped.setSSLParameters(params);
+    assertThat(wrapped.getSupportedCipherSuites()).isNotEmpty();
+
     wrapped.close();
     wrapped.close();
     tracker.tick();
     assertThat(closedGauge.get()).isEqualTo(1);
     assertThat(closedCount.get()).isEqualTo(1);
     assertThat(durations.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void testDetectPrincipalImpersonatedAndGceMetadataGating() {
+    GoogleCredentials source = GoogleCredentials.create(new AccessToken("tok", null));
+    ImpersonatedCredentials impersonated =
+        ImpersonatedCredentials.create(
+            source, "target-sa@my-proj.iam.gserviceaccount.com", null, Collections.emptyList(), 60);
+    AtomicBoolean metadataCalled = new AtomicBoolean(false);
+    String principal =
+        TelemetryConstants.detectPrincipal(
+            impersonated,
+            url -> {
+              metadataCalled.set(true);
+              return "gce-sa@my-proj.iam.gserviceaccount.com";
+            },
+            true);
+    assertThat(principal).isEqualTo("target-sa@my-proj.iam.gserviceaccount.com");
+    assertThat(metadataCalled.get()).isFalse();
+
+    // Off-GCP must not query metadata even for ComputeEngineCredentials.
+    ComputeEngineCredentials gceCreds = ComputeEngineCredentials.create();
+    assertThat(
+            TelemetryConstants.detectPrincipal(
+                gceCreds,
+                url -> {
+                  metadataCalled.set(true);
+                  return "gce-sa@my-proj.iam.gserviceaccount.com";
+                },
+                false))
+        .isEmpty();
+    assertThat(metadataCalled.get()).isFalse();
+
+    // Non-GCE credentials on GCE must not query metadata email.
+    assertThat(
+            TelemetryConstants.detectPrincipal(
+                source,
+                url -> {
+                  metadataCalled.set(true);
+                  return "gce-sa@my-proj.iam.gserviceaccount.com";
+                },
+                true))
+        .isEmpty();
+    assertThat(metadataCalled.get()).isFalse();
+
+    // ComputeEngineCredentials on GCE queries metadata email.
+    assertThat(
+            TelemetryConstants.detectPrincipal(
+                gceCreds,
+                url -> {
+                  metadataCalled.set(true);
+                  return "gce-sa@my-proj.iam.gserviceaccount.com";
+                },
+                true))
+        .isEqualTo("gce-sa@my-proj.iam.gserviceaccount.com");
+    assertThat(metadataCalled.get()).isTrue();
+  }
+
+  @Test
+  public void testExporterNegativeNanoTimeDoesNotSuppressExportsAndBackoffExpires() {
+    AtomicLong fakeNanoTime = new AtomicLong(-10_000_000_000L);
+    ServiceTimeSeriesExporter exporter =
+        new ServiceTimeSeriesExporter(
+            "my-proj",
+            metricClient,
+            "sa@my-proj.iam.gserviceaccount.com",
+            1_000L,
+            4_000L,
+            100L,
+            400L,
+            fakeNanoTime::get);
+
+    MetricData sampleMetric =
+        ImmutableMetricData.createLongSum(
+            Resource.empty(),
+            io.opentelemetry.sdk.common.InstrumentationScopeInfo.empty(),
+            TelemetryConstants.OPEN_CONNECTION_COUNT,
+            "",
+            TelemetryConstants.UNIT_COUNT,
+            ImmutableSumData.create(
+                true,
+                io.opentelemetry.sdk.metrics.data.AggregationTemporality.CUMULATIVE,
+                Collections.singletonList(
+                    ImmutableLongPointData.create(
+                        1_000_000_000L,
+                        1_000_000_000L,
+                        Attributes.of(
+                            AttributeKey.stringKey(TelemetryConstants.RESOURCE_CONTAINER),
+                            "my-proj",
+                            AttributeKey.stringKey(TelemetryConstants.STATUS),
+                            TelemetryConstants.CONNECT_SUCCESS),
+                        1L))));
+
+    // Before any error, negative System.nanoTime() must NOT suppress exports.
+    assertThat(exporter.export(Collections.singletonList(sampleMetric)).isSuccess()).isTrue();
+    assertThat(fakeService.requests).hasSize(1);
+    // Same-ms cumulative interval must advance endTime rather than shifting startTime backwards.
+    TimeSeries written = fakeService.requests.get(0).getTimeSeries(0);
+    assertThat(written.getPoints(0).getInterval().getStartTime().getSeconds()).isEqualTo(1L);
+    assertThat(written.getPoints(0).getInterval().getStartTime().getNanos()).isEqualTo(0);
+    assertThat(written.getPoints(0).getInterval().getEndTime().getSeconds()).isEqualTo(1L);
+    assertThat(written.getPoints(0).getInterval().getEndTime().getNanos()).isEqualTo(1_000_000);
+
+    // UNAUTHENTICATED wrapping SocketTimeoutException must use transient backoff (100ms).
+    StatusRuntimeException unauthTimeout =
+        Status.UNAUTHENTICATED
+            .withDescription("token timeout")
+            .withCause(new SocketTimeoutException("read timed out"))
+            .asRuntimeException();
+    exporter.handleExportError(unauthTimeout);
+    assertThat(exporter.getBackoffMsForTests()).isEqualTo(100L);
+
+    // While within backoff window (still negative nanoTime), exports are suppressed.
+    exporter.export(Collections.singletonList(sampleMetric));
+    assertThat(fakeService.requests).hasSize(1);
+
+    // Advance past max jittered transient backoff (120ms -> advance 200ms) -> export resumes.
+    fakeNanoTime.addAndGet(TimeUnit.MILLISECONDS.toNanos(200L));
+    exporter.export(Collections.singletonList(sampleMetric));
+    assertThat(fakeService.requests).hasSize(2);
+
+    // Wrapped InterruptedException restores thread interrupt status and does not trigger backoff.
+    try {
+      exporter.handleExportError(new RuntimeException("wrapped", new InterruptedException("stop")));
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+      assertThat(exporter.getBackoffMsForTests()).isEqualTo(0L);
+    } finally {
+      Thread.interrupted(); // clear interrupt flag for test runner
+    }
+  }
+
+  @Test
+  public void testImmutableInstanceRecorderEngineUpgradePreservesOpenConnectionsPairing() {
+    TelemetryManager.clientFactoryOverride =
+        (creds, universeDomain, quotaProject, userAgent) -> metricClient;
+    TelemetryManager.metadataFetcherOverride = url -> null;
+
+    TelemetryManager manager =
+        new TelemetryManager(
+            new ConnectorConfig.Builder().build(),
+            new StubCredentialFactory(),
+            executor,
+            "ua",
+            "1.31.3",
+            k -> null);
+    CloudSqlInstanceName instanceName = new CloudSqlInstanceName("my-proj:us-central1:my-inst");
+    MetricAttributes attrs = MetricAttributes.success(AuthType.PASSWORD, IpType.PUBLIC);
+
+    // Open first connection while database engine is still "unknown".
+    MetricRecorder unknownRecorder =
+        manager.getRecorder(instanceName, TelemetryConstants.UNKNOWN_VALUE);
+    assertThat(unknownRecorder.getDatabaseEngine()).isEqualTo(TelemetryConstants.UNKNOWN_VALUE);
+    unknownRecorder.recordOpenConnection(attrs);
+
+    // Discover real engine -> cached recorder is replaced with a new immutable instance.
+    MetricRecorder pgRecorder =
+        manager.getRecorder(instanceName, TelemetryConstants.ENGINE_POSTGRESQL);
+    assertThat(pgRecorder).isNotSameInstanceAs(unknownRecorder);
+    assertThat(pgRecorder.getDatabaseEngine()).isEqualTo(TelemetryConstants.ENGINE_POSTGRESQL);
+    assertThat(unknownRecorder.getDatabaseEngine()).isEqualTo(TelemetryConstants.UNKNOWN_VALUE);
+
+    // Open second connection on "postgresql", then close both connections on their own recorders.
+    pgRecorder.recordOpenConnection(attrs);
+    unknownRecorder.recordClosedConnection(attrs);
+    pgRecorder.recordClosedConnection(attrs);
+
+    manager.shutdown();
+
+    Map<String, Long> openConnsByEngine = new HashMap<>();
+    for (CreateTimeSeriesRequest req : fakeService.requests) {
+      for (TimeSeries ts : req.getTimeSeriesList()) {
+        if ((TelemetryConstants.METRIC_PREFIX + "/" + TelemetryConstants.OPEN_CONNECTIONS)
+            .equals(ts.getMetric().getType())) {
+          String engine = ts.getResource().getLabelsMap().get("database_engine_type");
+          openConnsByEngine.put(engine, ts.getPoints(0).getValue().getInt64Value());
+        }
+      }
+    }
+    assertThat(openConnsByEngine).containsEntry("unknown", 0L);
+    assertThat(openConnsByEngine).containsEntry("postgresql", 0L);
   }
 }

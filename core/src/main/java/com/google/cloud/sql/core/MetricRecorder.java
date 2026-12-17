@@ -18,7 +18,7 @@ package com.google.cloud.sql.core;
 
 /** Records built-in client-side metrics for a Cloud SQL instance. */
 interface MetricRecorder {
-  void setDatabaseEngine(String databaseEngineType);
+  MetricRecorder withDatabaseEngine(String databaseEngineType);
 
   String getDatabaseEngine();
 

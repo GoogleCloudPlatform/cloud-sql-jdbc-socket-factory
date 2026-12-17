@@ -62,9 +62,15 @@ public class CloudSqlConnection implements Connection {
 
   @Override
   public Publisher<Void> close() {
-    Publisher<Void> closePublisher = delegate.close();
     if (onClose == null) {
-      return closePublisher;
+      return delegate.close();
+    }
+    Publisher<Void> closePublisher;
+    try {
+      closePublisher = delegate.close();
+    } catch (Throwable err) {
+      onClose.run();
+      throw err;
     }
     return Mono.from(closePublisher).doFinally(signal -> onClose.run());
   }

@@ -212,15 +212,20 @@ public final class InternalConnectorRegistry {
    */
   public Runnable recordR2dbcConnectionOpen(
       ConnectionConfig config, ConnectionMetadata metadata, long startTimeNanos) {
-    Connector connector =
-        config.getNamedConnector() != null
-            ? getNamedConnector(config.getNamedConnector())
-            : getConnector(config);
-    ConnectionConfig effective =
-        config.getNamedConnector() != null
-            ? config.withConnectorConfig(connector.getConfig())
-            : config;
-    return connector.recordExternalConnectionOpen(effective, metadata, startTimeNanos);
+    try {
+      Connector connector =
+          config.getNamedConnector() != null
+              ? getNamedConnector(config.getNamedConnector())
+              : getConnector(config);
+      ConnectionConfig effective =
+          config.getNamedConnector() != null
+              ? config.withConnectorConfig(connector.getConfig())
+              : config;
+      return connector.recordExternalConnectionOpen(effective, metadata, startTimeNanos);
+    } catch (Throwable err) {
+      logger.debug("Built-in metrics failed to record R2DBC connection open: {}", err.toString());
+      return () -> {};
+    }
   }
 
   /** Internal use only: Records a failed R2DBC connection attempt. */
@@ -230,15 +235,20 @@ public final class InternalConnectorRegistry {
       long startTimeNanos,
       Throwable err,
       boolean isRefresh) {
-    Connector connector =
-        config.getNamedConnector() != null
-            ? getNamedConnector(config.getNamedConnector())
-            : getConnector(config);
-    ConnectionConfig effective =
-        config.getNamedConnector() != null
-            ? config.withConnectorConfig(connector.getConfig())
-            : config;
-    connector.recordExternalConnectionFailure(effective, metadata, startTimeNanos, err, isRefresh);
+    try {
+      Connector connector =
+          config.getNamedConnector() != null
+              ? getNamedConnector(config.getNamedConnector())
+              : getConnector(config);
+      ConnectionConfig effective =
+          config.getNamedConnector() != null
+              ? config.withConnectorConfig(connector.getConfig())
+              : config;
+      connector.recordExternalConnectionFailure(
+          effective, metadata, startTimeNanos, err, isRefresh);
+    } catch (Throwable ignored) {
+      // Never mask original connection error if metrics recording fails.
+    }
   }
 
   static String getConnectorVersion() {

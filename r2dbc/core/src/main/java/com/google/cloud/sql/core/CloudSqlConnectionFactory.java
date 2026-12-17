@@ -24,6 +24,8 @@ import io.r2dbc.spi.ConnectionFactory;
 import io.r2dbc.spi.ConnectionFactoryMetadata;
 import io.r2dbc.spi.ConnectionFactoryOptions;
 import io.r2dbc.spi.ConnectionFactoryProvider;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.reactivestreams.Publisher;
 import reactor.core.publisher.Mono;
@@ -58,27 +60,74 @@ public class CloudSqlConnectionFactory implements ConnectionFactory {
 
   @Override
   public Publisher<? extends Connection> create() {
-    long startTimeNanos = System.nanoTime();
-    InternalConnectorRegistry registry = registrySupplier.get();
-    ConnectionMetadata metadata;
+    return Mono.defer(
+            () -> {
+              long startTimeNanos = System.nanoTime();
+              InternalConnectorRegistry registry = registrySupplier.get();
+              ConnectionMetadata metadata;
+              try {
+                metadata = registry.getConnectionMetadata(config);
+              } catch (RuntimeException err) {
+                registry.recordR2dbcConnectionFailure(config, null, startTimeNanos, err, true);
+                return Mono.error(err);
+              }
+              Publisher<? extends Connection> delegatePublisher;
+              try {
+                String hostIp = metadata.getPreferredIpAddresses().get(0);
+                builder.option(HOST, hostIp).option(PORT, SERVER_PROXY_PORT);
+                delegatePublisher = supplier.get().create(builder.build()).create();
+              } catch (RuntimeException err) {
+                registry.recordR2dbcConnectionFailure(config, metadata, startTimeNanos, err, false);
+                return Mono.error(err);
+              }
+              AtomicBoolean cancelled = new AtomicBoolean(false);
+              AtomicBoolean delivered = new AtomicBoolean(false);
+              AtomicReference<CloudSqlConnection> openedRef = new AtomicReference<>();
+              return Mono.from(delegatePublisher)
+                  .doOnError(
+                      err ->
+                          registry.recordR2dbcConnectionFailure(
+                              config, metadata, startTimeNanos, err, false))
+                  .map(
+                      c -> {
+                        CloudSqlConnection wrapped =
+                            new CloudSqlConnection(
+                                config,
+                                c,
+                                registry.recordR2dbcConnectionOpen(
+                                    config, metadata, startTimeNanos));
+                        openedRef.set(wrapped);
+                        if (cancelled.get()) {
+                          CloudSqlConnection toClose = openedRef.getAndSet(null);
+                          if (toClose != null) {
+                            closeDiscarded(toClose);
+                          }
+                        }
+                        return wrapped;
+                      })
+                  .doOnNext(
+                      conn -> {
+                        delivered.set(true);
+                        openedRef.set(null);
+                      })
+                  .doOnCancel(
+                      () -> {
+                        cancelled.set(true);
+                        CloudSqlConnection toClose = openedRef.getAndSet(null);
+                        if (toClose != null && !delivered.get()) {
+                          closeDiscarded(toClose);
+                        }
+                      });
+            })
+        .doOnDiscard(CloudSqlConnection.class, CloudSqlConnectionFactory::closeDiscarded);
+  }
+
+  private static void closeDiscarded(CloudSqlConnection conn) {
     try {
-      metadata = registry.getConnectionMetadata(config);
-    } catch (RuntimeException err) {
-      registry.recordR2dbcConnectionFailure(config, null, startTimeNanos, err, true);
-      throw err;
+      Mono.from(conn.close()).subscribe(v -> {}, err -> {});
+    } catch (Throwable ignored) {
+      // Best-effort cleanup on reactive discard/cancel.
     }
-    String hostIp = metadata.getPreferredIpAddresses().get(0);
-    builder.option(HOST, hostIp).option(PORT, SERVER_PROXY_PORT);
-    return Mono.from(supplier.get().create(builder.build()).create())
-        .doOnError(
-            err ->
-                registry.recordR2dbcConnectionFailure(config, metadata, startTimeNanos, err, false))
-        .map(
-            c ->
-                new CloudSqlConnection(
-                    config,
-                    c,
-                    registry.recordR2dbcConnectionOpen(config, metadata, startTimeNanos)));
   }
 
   @Override

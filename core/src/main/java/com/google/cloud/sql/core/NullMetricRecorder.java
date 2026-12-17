@@ -21,7 +21,9 @@ enum NullMetricRecorder implements MetricRecorder {
   INSTANCE;
 
   @Override
-  public void setDatabaseEngine(String databaseEngineType) {}
+  public MetricRecorder withDatabaseEngine(String databaseEngineType) {
+    return this;
+  }
 
   @Override
   public String getDatabaseEngine() {

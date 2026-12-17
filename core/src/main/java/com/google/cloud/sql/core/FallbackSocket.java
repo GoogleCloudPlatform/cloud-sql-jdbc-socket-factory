@@ -294,11 +294,20 @@ class FallbackSocket extends Socket {
             }
 
             Socket fallback = fallbackSupplier.get();
-            byte[] buffered = initialWrites.toByteArray();
-            initialWrites.reset();
-            if (buffered.length > 0) {
-              fallback.getOutputStream().write(buffered);
-              fallback.getOutputStream().flush();
+            try {
+              byte[] buffered = initialWrites.toByteArray();
+              initialWrites.reset();
+              if (buffered.length > 0) {
+                fallback.getOutputStream().write(buffered);
+                fallback.getOutputStream().flush();
+              }
+            } catch (IOException | RuntimeException writeErr) {
+              try {
+                fallback.close();
+              } catch (IOException suppressed) {
+                writeErr.addSuppressed(suppressed);
+              }
+              throw writeErr;
             }
             directSocket = fallback;
             firstReadDone = true;

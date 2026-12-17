@@ -39,7 +39,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLSocket;
@@ -245,7 +244,8 @@ class Connector {
           try {
             verifySqlDataDomainName(instanceName, resolvedConfig.getDomainName());
           } catch (IOException | RuntimeException err) {
-            recordDialFailure(mr, resolvedConfig, IpType.SQL_DATA, dialStartNanos, err, false);
+            boolean isRefresh = !(err instanceof SSLHandshakeException);
+            recordDialFailure(mr, resolvedConfig, IpType.SQL_DATA, dialStartNanos, err, isRefresh);
             throw err;
           }
         }
@@ -270,55 +270,107 @@ class Connector {
                         + "Falling back to direct IP.",
                     instanceName.getConnectionName()));
             state.setAllowed(false);
-            return connectDirect(config, resolvedConfig, timeoutMs, System.nanoTime());
+            return connectDirect(resolvedConfig, timeoutMs, System.nanoTime());
           }
           throw t;
         }
 
-        final AtomicBoolean attemptRecorded = new AtomicBoolean(false);
-        final AtomicBoolean opened = new AtomicBoolean(false);
-        final AtomicBoolean closed = new AtomicBoolean(false);
-        final AtomicLong openTimeNanos = new AtomicLong(0L);
+        final Object metricsLock = new Object();
+        final SqlDataMetricsState metricsState = new SqlDataMetricsState();
         final MetricAttributes sqlDataOkAttrs =
             MetricAttributes.success(resolvedConfig.getAuthType(), IpType.SQL_DATA);
+        final InstrumentedSocket.Tracker tracker = telemetryManager.getSocketTracker();
 
         Runnable recordSqlDataSuccess =
             () -> {
-              if (!attemptRecorded.compareAndSet(false, true)) {
-                return;
+              long now;
+              synchronized (metricsLock) {
+                if (metricsState.attemptRecorded) {
+                  return;
+                }
+                metricsState.attemptRecorded = true;
+                now = System.nanoTime();
+                metricsState.openTimeNanos = now;
+                metricsState.opened = true;
+                mr.recordOpenConnection(sqlDataOkAttrs);
               }
-              long now = System.nanoTime();
-              openTimeNanos.set(now);
-              opened.set(true);
-              mr.recordOpenConnection(sqlDataOkAttrs);
               mr.recordConnectLatencies(
                   sqlDataOkAttrs, Math.max(0.0, (now - dialStartNanos) / 1_000_000.0));
               mr.recordOpenConnectionCount(sqlDataOkAttrs);
             };
         java.util.function.Consumer<Throwable> recordSqlDataFailure =
             err -> {
-              if (!attemptRecorded.compareAndSet(false, true)) {
-                return;
+              InstrumentedSocket.Bookkeeping bk;
+              synchronized (metricsLock) {
+                if (metricsState.attemptRecorded) {
+                  return;
+                }
+                metricsState.attemptRecorded = true;
+                bk = metricsState.bookkeeping;
+                metricsState.bookkeeping = null;
               }
+              tracker.cancel(bk);
               recordDialFailure(mr, resolvedConfig, IpType.SQL_DATA, dialStartNanos, err, false);
             };
         Runnable recordSqlDataClose =
             () -> {
-              recordSqlDataSuccess.run();
-              if (!opened.get() || !closed.compareAndSet(false, true)) {
-                return;
+              boolean openedNow = false;
+              long openNanos = -1L;
+              long now = 0L;
+              InstrumentedSocket.Bookkeeping bk;
+              synchronized (metricsLock) {
+                if (!metricsState.attemptRecorded) {
+                  metricsState.attemptRecorded = true;
+                  now = System.nanoTime();
+                  metricsState.openTimeNanos = now;
+                  metricsState.opened = true;
+                  openedNow = true;
+                  mr.recordOpenConnection(sqlDataOkAttrs);
+                }
+                bk = metricsState.bookkeeping;
+                metricsState.bookkeeping = null;
+                if (metricsState.opened && !metricsState.closed) {
+                  metricsState.closed = true;
+                  openNanos = metricsState.openTimeNanos;
+                }
               }
-              double durationSec =
-                  Math.max(0.0, (System.nanoTime() - openTimeNanos.get()) / 1_000_000_000.0);
-              mr.recordClosedConnection(sqlDataOkAttrs);
-              mr.recordClosedConnectionCount(sqlDataOkAttrs);
-              mr.recordConnectionDuration(sqlDataOkAttrs, durationSec);
+              tracker.cancel(bk);
+              if (openedNow) {
+                mr.recordConnectLatencies(
+                    sqlDataOkAttrs, Math.max(0.0, (now - dialStartNanos) / 1_000_000.0));
+                mr.recordOpenConnectionCount(sqlDataOkAttrs);
+              }
+              if (openNanos >= 0L) {
+                double durationSec =
+                    Math.max(0.0, (System.nanoTime() - openNanos) / 1_000_000_000.0);
+                mr.recordClosedConnection(sqlDataOkAttrs);
+                mr.recordClosedConnectionCount(sqlDataOkAttrs);
+                mr.recordConnectionDuration(sqlDataOkAttrs, durationSec);
+              }
+            };
+        Runnable recordSqlDataAbandoned =
+            () -> {
+              long openNanos = -1L;
+              synchronized (metricsLock) {
+                metricsState.bookkeeping = null;
+                if (metricsState.opened && !metricsState.closed) {
+                  metricsState.closed = true;
+                  openNanos = metricsState.openTimeNanos;
+                }
+              }
+              if (openNanos >= 0L) {
+                double durationSec =
+                    Math.max(0.0, (System.nanoTime() - openNanos) / 1_000_000_000.0);
+                mr.recordClosedConnection(sqlDataOkAttrs);
+                mr.recordClosedConnectionCount(sqlDataOkAttrs);
+                mr.recordConnectionDuration(sqlDataOkAttrs, durationSec);
+              }
             };
 
         Socket fallbackSocket =
             new FallbackSocket(
                 sqlDataSocket,
-                () -> connectDirect(config, resolvedConfig, timeoutMs, System.nanoTime()),
+                () -> connectDirect(resolvedConfig, timeoutMs, System.nanoTime()),
                 () -> {
                   logger.warn(
                       String.format(
@@ -329,56 +381,76 @@ class Connector {
                 },
                 recordSqlDataFailure);
 
-        return new ResourceExhaustedTrackingSocket(
-            fallbackSocket,
-            state::onResourceExhausted,
-            () -> {
-              state.onSuccess();
-              recordSqlDataSuccess.run();
-            },
-            recordSqlDataFailure,
-            recordSqlDataClose);
+        ResourceExhaustedTrackingSocket trackingSocket =
+            new ResourceExhaustedTrackingSocket(
+                fallbackSocket,
+                state::onResourceExhausted,
+                () -> {
+                  state.onSuccess();
+                  recordSqlDataSuccess.run();
+                },
+                recordSqlDataFailure,
+                recordSqlDataClose);
+        if (mr != NullMetricRecorder.INSTANCE) {
+          InstrumentedSocket.Bookkeeping bk =
+              tracker.register(trackingSocket, recordSqlDataAbandoned);
+          synchronized (metricsLock) {
+            if (metricsState.closed || (metricsState.attemptRecorded && !metricsState.opened)) {
+              tracker.cancel(bk);
+            } else {
+              metricsState.bookkeeping = bk;
+            }
+          }
+        }
+        return trackingSocket;
       }
     }
 
-    return connectDirect(config, resolvedConfig, timeoutMs, dialStartNanos);
+    return connectDirect(resolvedConfig, timeoutMs, dialStartNanos);
+  }
+
+  private static final class SqlDataMetricsState {
+    boolean attemptRecorded = false;
+    boolean opened = false;
+    boolean closed = false;
+    long openTimeNanos = 0L;
+    InstrumentedSocket.Bookkeeping bookkeeping = null;
   }
 
   private Socket connectDirect(
-      ConnectionConfig config,
-      ConnectionConfig resolvedForMetrics,
-      long timeoutMs,
-      long startTimeNanos)
-      throws IOException {
+      ConnectionConfig resolvedForMetrics, long timeoutMs, long startTimeNanos) throws IOException {
     CloudSqlInstanceName instanceName =
         new CloudSqlInstanceName(resolvedForMetrics.getCloudSqlInstance());
-    IpType requestedIpType =
+    IpType firstRequested =
         resolvedForMetrics.getIpTypes().isEmpty()
             ? IpType.PUBLIC
             : resolvedForMetrics.getIpTypes().get(0);
+    IpType preMetadataIpType = firstRequested == IpType.SQL_DATA ? null : firstRequested;
     MetricRecorder mr =
         telemetryManager.getRecorder(instanceName, TelemetryConstants.UNKNOWN_VALUE);
 
     MonitoredCache instance;
     ConnectionMetadata metadata;
     try {
-      instance = getConnection(config);
+      instance = getConnectionResolved(resolvedForMetrics);
       metadata = instance.getConnectionMetadata(timeoutMs);
     } catch (RuntimeException e) {
-      recordDialFailure(mr, resolvedForMetrics, requestedIpType, startTimeNanos, e, true);
+      recordDialFailure(mr, resolvedForMetrics, preMetadataIpType, startTimeNanos, e, true);
       throw e;
     }
     ConnectionConfig resolvedConfig = instance.getConfig();
+    CloudSqlInstanceName resolvedInstanceName =
+        new CloudSqlInstanceName(resolvedConfig.getCloudSqlInstance());
 
     mr =
         telemetryManager.getRecorder(
-            instanceName,
+            resolvedInstanceName,
             TelemetryConstants.detectDatabaseEngineType(metadata.getDatabaseVersion()));
     IpType effectiveIpType =
-        metadata.getResolvedIpType() != null ? metadata.getResolvedIpType() : requestedIpType;
+        metadata.getResolvedIpType() != null ? metadata.getResolvedIpType() : preMetadataIpType;
 
     try {
-      SSLSocket socket = dialDirectSocket(instance.getConfig(), metadata, 0);
+      SSLSocket socket = dialDirectSocket(resolvedConfig, metadata, 0);
       if (resolvedConfig.getAuthType() == com.google.cloud.sql.AuthType.IAM
           && metadata.isPostgres()) {
         socket = new PostgresSocket(socket, instance::recordIamPrincipal);
@@ -387,7 +459,7 @@ class Connector {
       String connectedIp =
           socket.getInetAddress() != null
               ? socket.getInetAddress().getHostAddress()
-              : instance.getConfig().getCloudSqlInstance();
+              : resolvedConfig.getCloudSqlInstance();
       logger.debug(String.format("[%s] Connected to instance successfully.", connectedIp));
 
       long openTimeNanos = System.nanoTime();
@@ -396,7 +468,7 @@ class Connector {
       mr.recordConnectLatencies(
           okAttrs, Math.max(0.0, (openTimeNanos - startTimeNanos) / 1_000_000.0));
       mr.recordOpenConnectionCount(okAttrs);
-      Socket resultSocket = socket;
+      SSLSocket resultSocket = socket;
       if (mr != NullMetricRecorder.INSTANCE) {
         resultSocket =
             new InstrumentedSocket(
@@ -541,8 +613,10 @@ class Connector {
   }
 
   MonitoredCache getConnection(final ConnectionConfig config) {
-    final ConnectionConfig updatedConfig = resolveConnectionName(config);
+    return getConnectionResolved(resolveConnectionName(config));
+  }
 
+  MonitoredCache getConnectionResolved(final ConnectionConfig updatedConfig) {
     // If the cache entry doesn't exist, or if the cache entry is closed,
     // replace it.
     MonitoredCache instance =
@@ -664,39 +738,57 @@ class Connector {
             authoritativeDnsNames, Instant.now().plusMillis(SQL_DATA_DOMAIN_CACHE_TTL_MS)));
   }
 
+  private CloudSqlInstanceName resolveInstanceNameForMetrics(
+      ConnectionConfig config, ConnectionMetadata metadata) {
+    if (metadata != null && metadata.getInstanceName() != null) {
+      return metadata.getInstanceName();
+    }
+    if (!Strings.isNullOrEmpty(config.getCloudSqlInstance())) {
+      return new CloudSqlInstanceName(config.getCloudSqlInstance());
+    }
+    ConnectionConfig resolvedConfig = resolveConnectionName(config);
+    return new CloudSqlInstanceName(resolvedConfig.getCloudSqlInstance());
+  }
+
   Runnable recordExternalConnectionOpen(
       ConnectionConfig config, ConnectionMetadata metadata, long startTimeNanos) {
-    ConnectionConfig resolvedConfig = resolveConnectionName(config);
-    CloudSqlInstanceName instanceName =
-        new CloudSqlInstanceName(resolvedConfig.getCloudSqlInstance());
-    String engine =
-        metadata != null
-            ? TelemetryConstants.detectDatabaseEngineType(metadata.getDatabaseVersion())
-            : TelemetryConstants.UNKNOWN_VALUE;
-    MetricRecorder mr = telemetryManager.getRecorder(instanceName, engine);
-    IpType effectiveIpType =
-        (metadata != null && metadata.getResolvedIpType() != null)
-            ? metadata.getResolvedIpType()
-            : (resolvedConfig.getIpTypes().isEmpty()
-                ? IpType.PUBLIC
-                : resolvedConfig.getIpTypes().get(0));
-    long openTimeNanos = System.nanoTime();
-    MetricAttributes okAttrs =
-        MetricAttributes.success(resolvedConfig.getAuthType(), effectiveIpType);
-    mr.recordOpenConnection(okAttrs);
-    mr.recordConnectLatencies(
-        okAttrs, Math.max(0.0, (openTimeNanos - startTimeNanos) / 1_000_000.0));
-    mr.recordOpenConnectionCount(okAttrs);
-    AtomicBoolean closed = new AtomicBoolean(false);
-    return () -> {
-      if (!closed.compareAndSet(false, true)) {
-        return;
-      }
-      double durationSec = Math.max(0.0, (System.nanoTime() - openTimeNanos) / 1_000_000_000.0);
-      mr.recordClosedConnection(okAttrs);
-      mr.recordClosedConnectionCount(okAttrs);
-      mr.recordConnectionDuration(okAttrs, durationSec);
-    };
+    try {
+      CloudSqlInstanceName instanceName = resolveInstanceNameForMetrics(config, metadata);
+      String engine =
+          metadata != null
+              ? TelemetryConstants.detectDatabaseEngineType(metadata.getDatabaseVersion())
+              : TelemetryConstants.UNKNOWN_VALUE;
+      MetricRecorder mr = telemetryManager.getRecorder(instanceName, engine);
+      IpType effectiveIpType =
+          (metadata != null && metadata.getResolvedIpType() != null)
+              ? metadata.getResolvedIpType()
+              : (config.getIpTypes().isEmpty() ? IpType.PUBLIC : config.getIpTypes().get(0));
+      long openTimeNanos = System.nanoTime();
+      MetricAttributes okAttrs = MetricAttributes.success(config.getAuthType(), effectiveIpType);
+      mr.recordOpenConnection(okAttrs);
+      mr.recordConnectLatencies(
+          okAttrs, Math.max(0.0, (openTimeNanos - startTimeNanos) / 1_000_000.0));
+      mr.recordOpenConnectionCount(okAttrs);
+      AtomicBoolean closed = new AtomicBoolean(false);
+      return () -> {
+        if (!closed.compareAndSet(false, true)) {
+          return;
+        }
+        try {
+          double durationSec = Math.max(0.0, (System.nanoTime() - openTimeNanos) / 1_000_000_000.0);
+          mr.recordClosedConnection(okAttrs);
+          mr.recordClosedConnectionCount(okAttrs);
+          mr.recordConnectionDuration(okAttrs, durationSec);
+        } catch (Throwable err) {
+          logger.debug(
+              "Built-in metrics failed to record external connection close: {}", err.toString());
+        }
+      };
+    } catch (Throwable err) {
+      logger.debug(
+          "Built-in metrics failed to record external connection open: {}", err.toString());
+      return () -> {};
+    }
   }
 
   void recordExternalConnectionFailure(
@@ -706,9 +798,7 @@ class Connector {
       Throwable err,
       boolean isRefresh) {
     try {
-      ConnectionConfig resolvedConfig = resolveConnectionName(config);
-      CloudSqlInstanceName instanceName =
-          new CloudSqlInstanceName(resolvedConfig.getCloudSqlInstance());
+      CloudSqlInstanceName instanceName = resolveInstanceNameForMetrics(config, metadata);
       String engine =
           metadata != null
               ? TelemetryConstants.detectDatabaseEngineType(metadata.getDatabaseVersion())
@@ -717,12 +807,10 @@ class Connector {
       IpType effectiveIpType =
           (metadata != null && metadata.getResolvedIpType() != null)
               ? metadata.getResolvedIpType()
-              : (resolvedConfig.getIpTypes().isEmpty()
-                  ? IpType.PUBLIC
-                  : resolvedConfig.getIpTypes().get(0));
-      recordDialFailure(mr, resolvedConfig, effectiveIpType, startTimeNanos, err, isRefresh);
-    } catch (RuntimeException ignored) {
-      // Never mask original connection error if instance name could not be resolved.
+              : (config.getIpTypes().isEmpty() ? IpType.PUBLIC : config.getIpTypes().get(0));
+      recordDialFailure(mr, config, effectiveIpType, startTimeNanos, err, isRefresh);
+    } catch (Throwable ignored) {
+      // Never mask original connection error if metrics fail or instance name could not resolve.
     }
   }
 

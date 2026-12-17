@@ -137,6 +137,7 @@ class ConnectionInfo {
         instanceMetadata.getDatabaseVersion(),
         securityProviderLibrary,
         sslData.isSslContextSupportsPqc(),
-        resolved.resolvedType);
+        resolved.resolvedType,
+        instanceName);
   }
 }

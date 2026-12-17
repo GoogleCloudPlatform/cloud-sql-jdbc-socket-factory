@@ -53,6 +53,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLSocket;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -247,6 +248,7 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
     try {
       Socket socket = connector.connect(config, TEST_MAX_REFRESH_MS);
       assertThat(socket).isInstanceOf(InstrumentedSocket.class);
+      assertThat(socket).isInstanceOf(SSLSocket.class);
       String line =
           new BufferedReader(new InputStreamReader(socket.getInputStream(), UTF_8)).readLine();
       assertThat(line).isEqualTo(SERVER_MESSAGE);
@@ -442,6 +444,69 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
     List<TimeSeries> openConns = fakeMetricService.allSeries("open_connections");
     assertThat(openConns).hasSize(1);
     assertThat(openConns.get(0).getPoints(0).getValue().getInt64Value()).isEqualTo(0L);
+  }
+
+  @Test
+  public void testClosingOneNamedConnectorDoesNotShutdownSharedExecutorForSecondConnector()
+      throws Exception {
+    sslServer = new FakeSslServer();
+    int port = sslServer.start(PUBLIC_IP);
+
+    ConnectionInfoRepositoryFactory repoFactory =
+        new StubConnectionInfoRepositoryFactory(fakeSuccessHttpTransport(Duration.ZERO));
+    InternalConnectorRegistry registry =
+        new InternalConnectorRegistry(
+            clientKeyPair,
+            repoFactory,
+            stubCredentialFactoryProvider,
+            port,
+            TEST_MAX_REFRESH_MS,
+            defaultExecutor);
+
+    try {
+      registry.register(
+          "conn-a", new ConnectorConfig.Builder().withApplicationName("app-a").build());
+      registry.register(
+          "conn-b", new ConnectorConfig.Builder().withApplicationName("app-b").build());
+
+      ConnectionConfig cfgA =
+          new ConnectionConfig.Builder()
+              .withCloudSqlInstance(INSTANCE)
+              .withIpTypes("PRIMARY")
+              .withNamedConnector("conn-a")
+              .build();
+      ConnectionConfig cfgB =
+          new ConnectionConfig.Builder()
+              .withCloudSqlInstance(INSTANCE)
+              .withIpTypes("PRIMARY")
+              .withNamedConnector("conn-b")
+              .build();
+
+      Socket sA = registry.connect(cfgA);
+      sA.close();
+
+      // Closing conn-a shuts down its TelemetryManager / PeriodicMetricReader, which MUST NOT
+      // shut down the shared InternalConnectorRegistry executor.
+      registry.close("conn-a");
+      assertThat(defaultExecutor.isShutdown()).isFalse();
+
+      // Second named connector continues dialing and exporting metrics cleanly.
+      Socket sB = registry.connect(cfgB);
+      assertThat(sB).isInstanceOf(SSLSocket.class);
+      sB.close();
+      registry.close("conn-b");
+    } finally {
+      registry.shutdown();
+    }
+
+    Map<String, Long> openByApp = new HashMap<>();
+    for (TimeSeries ts : fakeMetricService.allSeries("open_connection_count")) {
+      String app = ts.getResource().getLabelsMap().get("application_name");
+      long val = ts.getPoints(0).getValue().getInt64Value();
+      openByApp.put(app, openByApp.getOrDefault(app, 0L) + val);
+    }
+    assertThat(openByApp).containsEntry("app-a", 1L);
+    assertThat(openByApp).containsEntry("app-b", 1L);
   }
 
   private Connector newDirectConnector(
