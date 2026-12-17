@@ -27,6 +27,7 @@ import io.r2dbc.spi.ConnectionFactoryProvider;
 import java.util.function.Supplier;
 import org.reactivestreams.Publisher;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /** {@link ConnectionFactory} for accessing Cloud SQL instances via R2DBC protocol. */
 public class CloudSqlConnectionFactory implements ConnectionFactory {
@@ -35,26 +36,44 @@ public class CloudSqlConnectionFactory implements ConnectionFactory {
   private final Supplier<ConnectionFactoryProvider> supplier;
   private final ConnectionFactoryOptions.Builder builder;
   private final ConnectionConfig config;
+  private final Supplier<InternalConnectorRegistry> registry;
 
   /** Creates an instance of ConnectionFactory that pulls and sets host ip before delegating. */
   public CloudSqlConnectionFactory(
       ConnectionConfig config,
       Supplier<ConnectionFactoryProvider> supplier,
       ConnectionFactoryOptions.Builder builder) {
+    this(config, supplier, builder, InternalConnectorRegistry::getInstance);
+  }
+
+  CloudSqlConnectionFactory(
+      ConnectionConfig config,
+      Supplier<ConnectionFactoryProvider> supplier,
+      ConnectionFactoryOptions.Builder builder,
+      Supplier<InternalConnectorRegistry> registry) {
     this.config = config;
     this.supplier = supplier;
     this.builder = builder;
+    this.registry = registry;
   }
 
   @Override
   public Publisher<? extends Connection> create() {
+    InternalConnectorRegistry connectorRegistry = registry.get();
     String hostIp =
-        InternalConnectorRegistry.getInstance()
-            .getConnectionMetadata(config)
-            .getPreferredIpAddresses()
-            .get(0);
+        connectorRegistry.getConnectionMetadata(config).getPreferredIpAddresses().get(0);
     builder.option(HOST, hostIp).option(PORT, SERVER_PROXY_PORT);
     return Mono.from(supplier.get().create(builder.build()).create())
+        .doOnError(
+            e ->
+                // The connect failed, so the cached connection info may be stale, e.g. the
+                // server CA was rotated and the TLS handshake now fails. Force a refresh so the
+                // next attempt uses fresh data, the same way Connector does for JDBC when the
+                // socket connect fails. Refreshes are rate limited, so this is cheap.
+                Mono.fromRunnable(() -> connectorRegistry.forceRefresh(config))
+                    // Execute in a default scheduler to prevent blocking.
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .subscribe())
         .map(c -> new CloudSqlConnection(config, c));
   }
 
