@@ -328,6 +328,51 @@ public class R2dbcMetricsTest extends CloudSqlCoreTestingBase {
   }
 
   @Test
+  public void testR2dbcGetConnectionMetadataFailureRecordsRefreshFailedError() {
+    InternalConnectorRegistry failingRegistry =
+        new InternalConnectorRegistry(
+            clientKeyPair,
+            new StubConnectionInfoRepositoryFactory(fakeBadGatewayException()),
+            stubCredentialFactoryProvider,
+            InternalConnectorRegistry.DEFAULT_SERVER_PROXY_PORT,
+            5000L,
+            defaultExecutor);
+    try {
+      ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
+      ConnectionConfig config =
+          new ConnectionConfig.Builder()
+              .withCloudSqlInstance(TEST_INSTANCE)
+              .withIpTypes("PUBLIC")
+              .withConnectorConfig(connectorConfig)
+              .build();
+
+      RecordingMetricRecorder recorder = new RecordingMetricRecorder();
+      failingRegistry
+          .getConnector(config)
+          .getTelemetryManager()
+          .setRecorderForTests(new CloudSqlInstanceName(TEST_INSTANCE), recorder);
+
+      CloudSqlConnectionFactory factory =
+          new CloudSqlConnectionFactory(
+              config,
+              () -> stubProvider(Mono.just(new StubR2dbcConnection())),
+              ConnectionFactoryOptions.builder(),
+              () -> failingRegistry);
+
+      assertThrows(RuntimeException.class, () -> Mono.from(factory.create()).block());
+
+      assertThat(recorder.openGauge.get()).isEqualTo(0);
+      assertThat(recorder.openCounts).hasSize(1);
+      assertThat(recorder.openCounts.get(0).getAttemptStatus()).isEqualTo("refresh_failed_error");
+      assertThat(recorder.openCounts.get(0).getConnectionPart()).isEqualTo("client_to_proxy");
+      assertThat(recorder.closedCounts).isEmpty();
+      assertThat(recorder.latenciesMs).hasSize(1);
+    } finally {
+      failingRegistry.shutdown();
+    }
+  }
+
+  @Test
   public void testR2dbcMetricsOptionParsingRejectsInvalidValues() {
     assertThat(
             GcpConnectionFactoryProvider.parseBooleanOption(

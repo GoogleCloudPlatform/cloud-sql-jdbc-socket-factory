@@ -189,11 +189,15 @@ public class TelemetryTest {
     assertThat(TelemetryConstants.isDefaultUniverseEndpoint("")).isTrue();
     assertThat(TelemetryConstants.isDefaultUniverseEndpoint("https://sqladmin.googleapis.com/"))
         .isTrue();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("  https://sqladmin.googleapis.com/  "))
+        .isTrue();
     assertThat(TelemetryConstants.isDefaultUniverseEndpoint("sqladmin.googleapis.com")).isTrue();
     assertThat(TelemetryConstants.isDefaultUniverseEndpoint("googleapis.com")).isTrue();
     assertThat(TelemetryConstants.isDefaultUniverseEndpoint("https://sqladmin.googleapis.com.:443"))
         .isTrue();
     assertThat(TelemetryConstants.isDefaultUniverseEndpoint("https://sqladmin.s3nsapis.fr/"))
+        .isFalse();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("  https://sqladmin.s3nsapis.fr/  "))
         .isFalse();
     assertThat(TelemetryConstants.isDefaultUniverseEndpoint("https://notgoogleapis.com/"))
         .isFalse();
@@ -809,5 +813,75 @@ public class TelemetryTest {
     }
     assertThat(openConnsByEngine).containsEntry("unknown", 0L);
     assertThat(openConnsByEngine).containsEntry("postgresql", 0L);
+  }
+
+  private static void createAbandonedInstrumentedSocket(
+      MetricRecorder recorder, InstrumentedSocket.Tracker tracker) throws Exception {
+    SSLSocket delegate = (SSLSocket) SSLSocketFactory.getDefault().createSocket();
+    new InstrumentedSocket(
+        delegate,
+        recorder,
+        MetricAttributes.success(AuthType.PASSWORD, IpType.PUBLIC),
+        System.nanoTime(),
+        tracker);
+  }
+
+  @Test
+  public void testInstrumentedSocketTrackerReapsAbandonedSocket() throws Exception {
+    AtomicInteger openGauge = new AtomicInteger();
+    AtomicInteger closedCount = new AtomicInteger();
+    AtomicInteger durations = new AtomicInteger();
+    MetricRecorder recorder =
+        new MetricRecorder() {
+          @Override
+          public MetricRecorder withDatabaseEngine(String databaseEngineType) {
+            return this;
+          }
+
+          @Override
+          public String getDatabaseEngine() {
+            return TelemetryConstants.ENGINE_POSTGRESQL;
+          }
+
+          @Override
+          public void recordOpenConnection(MetricAttributes attrs) {
+            openGauge.incrementAndGet();
+          }
+
+          @Override
+          public void recordClosedConnection(MetricAttributes attrs) {
+            openGauge.decrementAndGet();
+          }
+
+          @Override
+          public void recordClosedConnectionCount(MetricAttributes attrs) {
+            closedCount.incrementAndGet();
+          }
+
+          @Override
+          public void recordConnectLatencies(MetricAttributes attrs, double latencyMs) {}
+
+          @Override
+          public void recordConnectionDuration(MetricAttributes attrs, double durationSec) {
+            durations.incrementAndGet();
+          }
+
+          @Override
+          public void recordOpenConnectionCount(MetricAttributes attrs) {}
+        };
+
+    InstrumentedSocket.Tracker tracker = new InstrumentedSocket.Tracker();
+    createAbandonedInstrumentedSocket(recorder, tracker);
+    assertThat(openGauge.get()).isEqualTo(1);
+
+    for (int i = 0; i < 40 && openGauge.get() > 0; i++) {
+      System.gc();
+      Thread.sleep(25);
+      tracker.tick();
+    }
+
+    assertThat(openGauge.get()).isEqualTo(0);
+    assertThat(closedCount.get()).isEqualTo(1);
+    assertThat(durations.get()).isEqualTo(1);
   }
 }

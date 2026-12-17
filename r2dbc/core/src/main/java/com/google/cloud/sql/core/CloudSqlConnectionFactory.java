@@ -24,7 +24,6 @@ import io.r2dbc.spi.ConnectionFactory;
 import io.r2dbc.spi.ConnectionFactoryMetadata;
 import io.r2dbc.spi.ConnectionFactoryOptions;
 import io.r2dbc.spi.ConnectionFactoryProvider;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.reactivestreams.Publisher;
@@ -58,6 +57,12 @@ public class CloudSqlConnectionFactory implements ConnectionFactory {
     this.registrySupplier = registrySupplier;
   }
 
+  private enum DeliveryState {
+    OPEN,
+    DELIVERED,
+    CANCELLED
+  }
+
   @Override
   public Publisher<? extends Connection> create() {
     return Mono.defer(
@@ -80,44 +85,27 @@ public class CloudSqlConnectionFactory implements ConnectionFactory {
                 registry.recordR2dbcConnectionFailure(config, metadata, startTimeNanos, err, false);
                 return Mono.error(err);
               }
-              AtomicBoolean cancelled = new AtomicBoolean(false);
-              AtomicBoolean delivered = new AtomicBoolean(false);
-              AtomicReference<CloudSqlConnection> openedRef = new AtomicReference<>();
+              AtomicReference<DeliveryState> state = new AtomicReference<>(DeliveryState.OPEN);
               return Mono.from(delegatePublisher)
                   .doOnError(
                       err ->
                           registry.recordR2dbcConnectionFailure(
                               config, metadata, startTimeNanos, err, false))
-                  .map(
-                      c -> {
+                  .<Connection>handle(
+                      (c, sink) -> {
                         CloudSqlConnection wrapped =
                             new CloudSqlConnection(
                                 config,
                                 c,
                                 registry.recordR2dbcConnectionOpen(
                                     config, metadata, startTimeNanos));
-                        openedRef.set(wrapped);
-                        if (cancelled.get()) {
-                          CloudSqlConnection toClose = openedRef.getAndSet(null);
-                          if (toClose != null) {
-                            closeDiscarded(toClose);
-                          }
+                        if (state.compareAndSet(DeliveryState.OPEN, DeliveryState.DELIVERED)) {
+                          sink.next(wrapped);
+                        } else {
+                          closeDiscarded(wrapped);
                         }
-                        return wrapped;
                       })
-                  .doOnNext(
-                      conn -> {
-                        delivered.set(true);
-                        openedRef.set(null);
-                      })
-                  .doOnCancel(
-                      () -> {
-                        cancelled.set(true);
-                        CloudSqlConnection toClose = openedRef.getAndSet(null);
-                        if (toClose != null && !delivered.get()) {
-                          closeDiscarded(toClose);
-                        }
-                      });
+                  .doOnCancel(() -> state.set(DeliveryState.CANCELLED));
             })
         .doOnDiscard(CloudSqlConnection.class, CloudSqlConnectionFactory::closeDiscarded);
   }

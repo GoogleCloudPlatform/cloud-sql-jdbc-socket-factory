@@ -20,11 +20,18 @@ import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 
+import com.google.api.client.http.HttpTransport;
+import com.google.api.client.http.LowLevelHttpRequest;
+import com.google.api.client.http.LowLevelHttpResponse;
+import com.google.api.client.testing.http.MockHttpTransport;
+import com.google.api.client.testing.http.MockLowLevelHttpRequest;
+import com.google.api.client.testing.http.MockLowLevelHttpResponse;
 import com.google.api.gax.core.NoCredentialsProvider;
 import com.google.api.gax.grpc.GrpcTransportChannel;
 import com.google.api.gax.rpc.FixedTransportChannelProvider;
 import com.google.cloud.monitoring.v3.MetricServiceClient;
 import com.google.cloud.monitoring.v3.MetricServiceSettings;
+import com.google.cloud.sql.AuthType;
 import com.google.cloud.sql.ComputePlatform;
 import com.google.cloud.sql.ConnectorConfig;
 import com.google.cloud.sql.IpType;
@@ -45,14 +52,22 @@ import io.grpc.testing.GrpcCleanupRule;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.net.InetAddress;
 import java.net.Socket;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
+import javax.naming.NameNotFoundException;
 import javax.net.ssl.SSLSocket;
 import org.junit.After;
 import org.junit.Before;
@@ -225,6 +240,14 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
             "1.31.3",
             k -> null);
     assertThat(googleapisEndpointOn.isEnabled()).isTrue();
+    defaultOn.shutdown();
+    explicitOff.shutdown();
+    tpcDefaultOff.shutdown();
+    tpcEnvOff.shutdown();
+    tpcExplicitOn.shutdown();
+    customEndpointOff.shutdown();
+    customEndpointExplicitOn.shutdown();
+    googleapisEndpointOn.shutdown();
   }
 
   @Test
@@ -507,6 +530,269 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
     }
     assertThat(openByApp).containsEntry("app-a", 1L);
     assertThat(openByApp).containsEntry("app-b", 1L);
+  }
+
+  @Test
+  public void testSqlDataPreconditionFailedFallsBackToDirectIpMetrics() throws Exception {
+    sslServer = new FakeSslServer();
+    int port = sslServer.start(PRIVATE_IP);
+
+    FakeSqlDataService fakeSqlData = new FakeSqlDataService();
+    fakeSqlData.failHandshake = true;
+    String sqlDataServerName = InProcessServerBuilder.generateName();
+    grpcCleanup.register(
+        InProcessServerBuilder.forName(sqlDataServerName)
+            .directExecutor()
+            .addService(fakeSqlData)
+            .build()
+            .start());
+    ManagedChannel sqlDataChannel =
+        grpcCleanup.register(
+            InProcessChannelBuilder.forName(sqlDataServerName).directExecutor().build());
+
+    ConnectorConfig cc = new ConnectorConfig.Builder().withSqlDataEndpoint("unused").build();
+    SqlDataClient sqlDataClient =
+        new SqlDataClient(cc, new StubCredentialFactory(), "test-ua", sqlDataChannel);
+    ConnectionInfoRepositoryFactory repoFactory =
+        new StubConnectionInfoRepositoryFactory(fakeSuccessHttpTransport(Duration.ZERO));
+    Connector connector =
+        new Connector(
+            cc,
+            repoFactory,
+            stubCredentialFactoryProvider.getInstanceCredentialFactory(cc),
+            defaultExecutor,
+            clientKeyPair,
+            10,
+            TEST_MAX_REFRESH_MS,
+            port,
+            null,
+            null,
+            new ProtocolHandler("test"),
+            sqlDataClient);
+
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withCloudSqlInstance(INSTANCE)
+            .withIpTypes(Collections.singletonList(IpType.SQL_DATA))
+            .withConnectorConfig(cc)
+            .build();
+
+    try {
+      Socket socket = connector.connect(config, TEST_MAX_REFRESH_MS);
+      String line =
+          new BufferedReader(new InputStreamReader(socket.getInputStream(), UTF_8)).readLine();
+      assertThat(line).isEqualTo(SERVER_MESSAGE);
+      socket.close();
+    } finally {
+      connector.close();
+    }
+
+    Map<String, Long> openByIpAndStatus = new HashMap<>();
+    for (TimeSeries ts : fakeMetricService.allSeries("open_connection_count")) {
+      String key =
+          ts.getMetric().getLabelsMap().get("instance_ip_type")
+              + ":"
+              + ts.getMetric().getLabelsMap().get("status");
+      long val = ts.getPoints(0).getValue().getInt64Value();
+      openByIpAndStatus.put(key, openByIpAndStatus.getOrDefault(key, 0L) + val);
+    }
+    assertThat(openByIpAndStatus).containsEntry("sql_data:api_call_failed", 1L);
+    assertThat(openByIpAndStatus).containsEntry("private:success", 1L);
+
+    List<TimeSeries> closedCount = fakeMetricService.allSeries("closed_connection_count");
+    assertThat(closedCount).hasSize(1);
+    assertThat(closedCount.get(0).getMetric().getLabelsMap())
+        .containsEntry("instance_ip_type", "private");
+    assertThat(closedCount.get(0).getPoints(0).getValue().getInt64Value()).isEqualTo(1L);
+
+    List<TimeSeries> openConns = fakeMetricService.allSeries("open_connections");
+    assertThat(openConns).hasSize(1);
+    assertThat(openConns.get(0).getPoints(0).getValue().getInt64Value()).isEqualTo(0L);
+  }
+
+  @Test
+  public void testSqlDataMetricsTrackerNegativeNanoTimeRecordsCloseAndAbandoned() {
+    AtomicInteger openGauge = new AtomicInteger();
+    AtomicInteger closedCount = new AtomicInteger();
+    List<Double> durations = new ArrayList<>();
+    MetricRecorder recorder =
+        new MetricRecorder() {
+          @Override
+          public MetricRecorder withDatabaseEngine(String databaseEngineType) {
+            return this;
+          }
+
+          @Override
+          public String getDatabaseEngine() {
+            return TelemetryConstants.UNKNOWN_VALUE;
+          }
+
+          @Override
+          public void recordOpenConnection(MetricAttributes attrs) {
+            openGauge.incrementAndGet();
+          }
+
+          @Override
+          public void recordClosedConnection(MetricAttributes attrs) {
+            openGauge.decrementAndGet();
+          }
+
+          @Override
+          public void recordClosedConnectionCount(MetricAttributes attrs) {
+            closedCount.incrementAndGet();
+          }
+
+          @Override
+          public void recordConnectLatencies(MetricAttributes attrs, double latencyMs) {}
+
+          @Override
+          public void recordConnectionDuration(MetricAttributes attrs, double durationSec) {
+            durations.add(durationSec);
+          }
+
+          @Override
+          public void recordOpenConnectionCount(MetricAttributes attrs) {}
+        };
+
+    ConnectionConfig cfg = new ConnectionConfig.Builder().withCloudSqlInstance(INSTANCE).build();
+    MetricAttributes okAttrs = MetricAttributes.success(AuthType.PASSWORD, IpType.SQL_DATA);
+
+    // 1. Explicit close with negative System.nanoTime().
+    AtomicLong fakeNanos = new AtomicLong(-5_000_000_000L);
+    Connector.SqlDataMetricsTracker closeTracker =
+        new Connector.SqlDataMetricsTracker(
+            recorder, cfg, okAttrs, -5_100_000_000L, null, fakeNanos::get);
+    closeTracker.onSuccess();
+    assertThat(openGauge.get()).isEqualTo(1);
+    fakeNanos.set(-3_000_000_000L);
+    closeTracker.onClose();
+    assertThat(openGauge.get()).isEqualTo(0);
+    assertThat(closedCount.get()).isEqualTo(1);
+    assertThat(durations).containsExactly(2.0);
+
+    // 2. Abandoned socket reap with negative System.nanoTime().
+    fakeNanos.set(-10_000_000_000L);
+    Connector.SqlDataMetricsTracker abandonedTracker =
+        new Connector.SqlDataMetricsTracker(
+            recorder, cfg, okAttrs, -10_100_000_000L, null, fakeNanos::get);
+    abandonedTracker.onSuccess();
+    assertThat(openGauge.get()).isEqualTo(1);
+    fakeNanos.set(-7_000_000_000L);
+    abandonedTracker.onAbandoned();
+    assertThat(openGauge.get()).isEqualTo(0);
+    assertThat(closedCount.get()).isEqualTo(2);
+    assertThat(durations).containsExactly(2.0, 3.0).inOrder();
+  }
+
+  @Test
+  public void testDomainNameFailoverRecordsNewInstanceIdAndEngine() throws Exception {
+    AtomicReference<String> currentInstance =
+        new AtomicReference<>("myProject:myRegion:myInstance");
+    DnsResolver resolver =
+        new DnsResolver() {
+          @Override
+          public Collection<String> resolveTxt(String domainName) throws NameNotFoundException {
+            if ("db.example.com".equals(domainName)) {
+              return Collections.singletonList(currentInstance.get());
+            }
+            throw new NameNotFoundException(domainName);
+          }
+
+          @Override
+          public List<InetAddress> resolveHost(String hostName) {
+            return Collections.emptyList();
+          }
+
+          @Override
+          public String resolveCname(String domainName) throws NameNotFoundException {
+            throw new NameNotFoundException(domainName);
+          }
+        };
+    sslServer =
+        new FakeSslServer(
+            TestKeys.getServerKeyPair().getPrivate(), TestKeys.getCasServerCertChain());
+    int port = sslServer.start(PRIVATE_IP);
+
+    MockHttpTransport baseTransport = fakeSuccessHttpPscCasTransport(Duration.ZERO);
+    HttpTransport failoverTransport =
+        new MockHttpTransport() {
+          @Override
+          public LowLevelHttpRequest buildRequest(String method, String url) throws IOException {
+            LowLevelHttpRequest req = baseTransport.buildRequest(method, url);
+            return new MockLowLevelHttpRequest() {
+              @Override
+              public LowLevelHttpResponse execute() throws IOException {
+                LowLevelHttpResponse resp = req.execute();
+                String body =
+                    new BufferedReader(new InputStreamReader(resp.getContent(), UTF_8))
+                        .lines()
+                        .collect(Collectors.joining("\n"));
+                if (url.contains("myInstance2")) {
+                  body = body.replace("POSTGRES14", "MYSQL_8_0");
+                }
+                return new MockLowLevelHttpResponse()
+                    .setContent(body)
+                    .setContentType(resp.getContentType())
+                    .setStatusCode(resp.getStatusCode());
+              }
+            };
+          }
+        };
+
+    ConnectorConfig cc = new ConnectorConfig.Builder().build();
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withDomainName("db.example.com")
+            .withIpTypes(Collections.singletonList(IpType.PRIVATE))
+            .withConnectorConfig(cc)
+            .build();
+
+    Connector connector =
+        new Connector(
+            cc,
+            new StubConnectionInfoRepositoryFactory(failoverTransport),
+            stubCredentialFactoryProvider.getInstanceCredentialFactory(cc),
+            defaultExecutor,
+            clientKeyPair,
+            10,
+            TEST_MAX_REFRESH_MS,
+            port,
+            resolver,
+            new ProtocolHandler("test"));
+
+    try {
+      Socket s1 = connector.connect(config, TEST_MAX_REFRESH_MS);
+      assertThat(new BufferedReader(new InputStreamReader(s1.getInputStream(), UTF_8)).readLine())
+          .isEqualTo(SERVER_MESSAGE);
+      s1.close();
+
+      currentInstance.set("myProject:myRegion:myInstance2");
+      sslServer.stop();
+      sslServer.start(PRIVATE_IP_2, port, TestKeys.getCasServerCertChain2());
+
+      Socket s2 = connector.connect(config, TEST_MAX_REFRESH_MS);
+      assertThat(new BufferedReader(new InputStreamReader(s2.getInputStream(), UTF_8)).readLine())
+          .isEqualTo(SERVER_MESSAGE);
+      s2.close();
+    } finally {
+      connector.close();
+    }
+
+    Map<String, String> engineByResourceId = new HashMap<>();
+    for (TimeSeries ts : fakeMetricService.allSeries("open_connection_count")) {
+      Map<String, String> res = ts.getResource().getLabelsMap();
+      engineByResourceId.put(res.get("resource_id"), res.get("database_engine_type"));
+    }
+    assertThat(engineByResourceId).containsEntry("myProject:myInstance", "postgresql");
+    assertThat(engineByResourceId).containsEntry("myProject:myInstance2", "mysql");
+
+    Map<String, Long> openConnsByResourceId = new HashMap<>();
+    for (TimeSeries ts : fakeMetricService.allSeries("open_connections")) {
+      String resourceId = ts.getResource().getLabelsMap().get("resource_id");
+      openConnsByResourceId.put(resourceId, ts.getPoints(0).getValue().getInt64Value());
+    }
+    assertThat(openConnsByResourceId).containsEntry("myProject:myInstance", 0L);
+    assertThat(openConnsByResourceId).containsEntry("myProject:myInstance2", 0L);
   }
 
   private Connector newDirectConnector(

@@ -40,6 +40,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLSocket;
 import jnr.unixsocket.UnixSocketAddress;
@@ -211,6 +212,9 @@ class Connector {
       return UnixSocketChannel.open(socketAddress).socket();
     }
 
+    // Ensure telemetry initialization finishes before starting the dial latency stopwatch so
+    // first-dial connect_latencies are never inflated by metadata probes or client setup.
+    telemetryManager.ensureInitialized();
     final long dialStartNanos = System.nanoTime();
     final ConnectionConfig resolvedConfig = resolveConnectionName(config);
     CloudSqlInstanceName instanceName =
@@ -275,97 +279,12 @@ class Connector {
           throw t;
         }
 
-        final Object metricsLock = new Object();
-        final SqlDataMetricsState metricsState = new SqlDataMetricsState();
         final MetricAttributes sqlDataOkAttrs =
             MetricAttributes.success(resolvedConfig.getAuthType(), IpType.SQL_DATA);
         final InstrumentedSocket.Tracker tracker = telemetryManager.getSocketTracker();
-
-        Runnable recordSqlDataSuccess =
-            () -> {
-              long now;
-              synchronized (metricsLock) {
-                if (metricsState.attemptRecorded) {
-                  return;
-                }
-                metricsState.attemptRecorded = true;
-                now = System.nanoTime();
-                metricsState.openTimeNanos = now;
-                metricsState.opened = true;
-                mr.recordOpenConnection(sqlDataOkAttrs);
-              }
-              mr.recordConnectLatencies(
-                  sqlDataOkAttrs, Math.max(0.0, (now - dialStartNanos) / 1_000_000.0));
-              mr.recordOpenConnectionCount(sqlDataOkAttrs);
-            };
-        java.util.function.Consumer<Throwable> recordSqlDataFailure =
-            err -> {
-              InstrumentedSocket.Bookkeeping bk;
-              synchronized (metricsLock) {
-                if (metricsState.attemptRecorded) {
-                  return;
-                }
-                metricsState.attemptRecorded = true;
-                bk = metricsState.bookkeeping;
-                metricsState.bookkeeping = null;
-              }
-              tracker.cancel(bk);
-              recordDialFailure(mr, resolvedConfig, IpType.SQL_DATA, dialStartNanos, err, false);
-            };
-        Runnable recordSqlDataClose =
-            () -> {
-              boolean openedNow = false;
-              long openNanos = -1L;
-              long now = 0L;
-              InstrumentedSocket.Bookkeeping bk;
-              synchronized (metricsLock) {
-                if (!metricsState.attemptRecorded) {
-                  metricsState.attemptRecorded = true;
-                  now = System.nanoTime();
-                  metricsState.openTimeNanos = now;
-                  metricsState.opened = true;
-                  openedNow = true;
-                  mr.recordOpenConnection(sqlDataOkAttrs);
-                }
-                bk = metricsState.bookkeeping;
-                metricsState.bookkeeping = null;
-                if (metricsState.opened && !metricsState.closed) {
-                  metricsState.closed = true;
-                  openNanos = metricsState.openTimeNanos;
-                }
-              }
-              tracker.cancel(bk);
-              if (openedNow) {
-                mr.recordConnectLatencies(
-                    sqlDataOkAttrs, Math.max(0.0, (now - dialStartNanos) / 1_000_000.0));
-                mr.recordOpenConnectionCount(sqlDataOkAttrs);
-              }
-              if (openNanos >= 0L) {
-                double durationSec =
-                    Math.max(0.0, (System.nanoTime() - openNanos) / 1_000_000_000.0);
-                mr.recordClosedConnection(sqlDataOkAttrs);
-                mr.recordClosedConnectionCount(sqlDataOkAttrs);
-                mr.recordConnectionDuration(sqlDataOkAttrs, durationSec);
-              }
-            };
-        Runnable recordSqlDataAbandoned =
-            () -> {
-              long openNanos = -1L;
-              synchronized (metricsLock) {
-                metricsState.bookkeeping = null;
-                if (metricsState.opened && !metricsState.closed) {
-                  metricsState.closed = true;
-                  openNanos = metricsState.openTimeNanos;
-                }
-              }
-              if (openNanos >= 0L) {
-                double durationSec =
-                    Math.max(0.0, (System.nanoTime() - openNanos) / 1_000_000_000.0);
-                mr.recordClosedConnection(sqlDataOkAttrs);
-                mr.recordClosedConnectionCount(sqlDataOkAttrs);
-                mr.recordConnectionDuration(sqlDataOkAttrs, durationSec);
-              }
-            };
+        final SqlDataMetricsTracker sqlDataMetrics =
+            new SqlDataMetricsTracker(
+                mr, resolvedConfig, sqlDataOkAttrs, dialStartNanos, tracker, System::nanoTime);
 
         Socket fallbackSocket =
             new FallbackSocket(
@@ -379,7 +298,7 @@ class Connector {
                           instanceName.getConnectionName()));
                   state.setAllowed(false);
                 },
-                recordSqlDataFailure);
+                sqlDataMetrics::onFailure);
 
         ResourceExhaustedTrackingSocket trackingSocket =
             new ResourceExhaustedTrackingSocket(
@@ -387,20 +306,14 @@ class Connector {
                 state::onResourceExhausted,
                 () -> {
                   state.onSuccess();
-                  recordSqlDataSuccess.run();
+                  sqlDataMetrics.onSuccess();
                 },
-                recordSqlDataFailure,
-                recordSqlDataClose);
+                sqlDataMetrics::onFailure,
+                sqlDataMetrics::onClose);
         if (mr != NullMetricRecorder.INSTANCE) {
           InstrumentedSocket.Bookkeeping bk =
-              tracker.register(trackingSocket, recordSqlDataAbandoned);
-          synchronized (metricsLock) {
-            if (metricsState.closed || (metricsState.attemptRecorded && !metricsState.opened)) {
-              tracker.cancel(bk);
-            } else {
-              metricsState.bookkeeping = bk;
-            }
-          }
+              tracker.register(trackingSocket, sqlDataMetrics::onAbandoned);
+          sqlDataMetrics.attachBookkeeping(bk);
         }
         return trackingSocket;
       }
@@ -409,12 +322,152 @@ class Connector {
     return connectDirect(resolvedConfig, timeoutMs, dialStartNanos);
   }
 
-  private static final class SqlDataMetricsState {
-    boolean attemptRecorded = false;
-    boolean opened = false;
-    boolean closed = false;
-    long openTimeNanos = 0L;
-    InstrumentedSocket.Bookkeeping bookkeeping = null;
+  /** Synchronized lifecycle tracker for deferred SQL Data socket metrics. */
+  static final class SqlDataMetricsTracker {
+    private final Object lock = new Object();
+    private final MetricRecorder recorder;
+    private final ConnectionConfig resolvedConfig;
+    private final MetricAttributes okAttrs;
+    private final long dialStartNanos;
+    private final InstrumentedSocket.Tracker tracker;
+    private final LongSupplier nanoTimeSupplier;
+    private boolean attemptRecorded = false;
+    private boolean opened = false;
+    private boolean closed = false;
+    private long openTimeNanos = 0L;
+    private InstrumentedSocket.Bookkeeping bookkeeping = null;
+
+    SqlDataMetricsTracker(
+        MetricRecorder recorder,
+        ConnectionConfig resolvedConfig,
+        MetricAttributes okAttrs,
+        long dialStartNanos,
+        InstrumentedSocket.Tracker tracker,
+        LongSupplier nanoTimeSupplier) {
+      this.recorder = recorder;
+      this.resolvedConfig = resolvedConfig;
+      this.okAttrs = okAttrs;
+      this.dialStartNanos = dialStartNanos;
+      this.tracker = tracker;
+      this.nanoTimeSupplier = nanoTimeSupplier;
+    }
+
+    void attachBookkeeping(InstrumentedSocket.Bookkeeping bk) {
+      boolean cancelNow = false;
+      synchronized (lock) {
+        if (closed || (attemptRecorded && !opened)) {
+          cancelNow = true;
+        } else {
+          this.bookkeeping = bk;
+        }
+      }
+      if (cancelNow && tracker != null) {
+        tracker.cancel(bk);
+      }
+    }
+
+    void onSuccess() {
+      long now;
+      synchronized (lock) {
+        if (attemptRecorded) {
+          return;
+        }
+        attemptRecorded = true;
+        now = nanoTimeSupplier.getAsLong();
+        openTimeNanos = now;
+        opened = true;
+        recorder.recordOpenConnection(okAttrs);
+      }
+      recorder.recordConnectLatencies(okAttrs, Math.max(0.0, (now - dialStartNanos) / 1_000_000.0));
+      recorder.recordOpenConnectionCount(okAttrs);
+    }
+
+    void onFailure(Throwable err) {
+      InstrumentedSocket.Bookkeeping bk;
+      synchronized (lock) {
+        if (attemptRecorded) {
+          return;
+        }
+        attemptRecorded = true;
+        bk = bookkeeping;
+        bookkeeping = null;
+      }
+      if (tracker != null) {
+        tracker.cancel(bk);
+      }
+      TelemetryConstants.ClassifiedError classified =
+          TelemetryConstants.classifyDialError(err, false);
+      MetricAttributes failAttrs =
+          MetricAttributes.failure(
+              resolvedConfig.getAuthType(),
+              IpType.SQL_DATA,
+              classified.connectionPart,
+              classified.status);
+      double latencyMs =
+          Math.max(0.0, (nanoTimeSupplier.getAsLong() - dialStartNanos) / 1_000_000.0);
+      recorder.recordConnectLatencies(failAttrs, latencyMs);
+      recorder.recordOpenConnectionCount(failAttrs);
+    }
+
+    void onClose() {
+      boolean openedNow = false;
+      boolean shouldRecordClose = false;
+      long openNanos = 0L;
+      long now = 0L;
+      InstrumentedSocket.Bookkeeping bk;
+      synchronized (lock) {
+        if (!attemptRecorded) {
+          attemptRecorded = true;
+          now = nanoTimeSupplier.getAsLong();
+          openTimeNanos = now;
+          opened = true;
+          openedNow = true;
+          recorder.recordOpenConnection(okAttrs);
+        }
+        bk = bookkeeping;
+        bookkeeping = null;
+        if (opened && !closed) {
+          closed = true;
+          openNanos = openTimeNanos;
+          shouldRecordClose = true;
+        }
+      }
+      if (tracker != null) {
+        tracker.cancel(bk);
+      }
+      if (openedNow) {
+        recorder.recordConnectLatencies(
+            okAttrs, Math.max(0.0, (now - dialStartNanos) / 1_000_000.0));
+        recorder.recordOpenConnectionCount(okAttrs);
+      }
+      if (shouldRecordClose) {
+        double durationSec =
+            Math.max(0.0, (nanoTimeSupplier.getAsLong() - openNanos) / 1_000_000_000.0);
+        recorder.recordClosedConnection(okAttrs);
+        recorder.recordClosedConnectionCount(okAttrs);
+        recorder.recordConnectionDuration(okAttrs, durationSec);
+      }
+    }
+
+    void onAbandoned() {
+      boolean shouldRecordClose = false;
+      long openNanos = 0L;
+      synchronized (lock) {
+        bookkeeping = null;
+        if (opened && !closed) {
+          closed = true;
+          openNanos = openTimeNanos;
+          shouldRecordClose = true;
+        }
+      }
+      if (shouldRecordClose) {
+        double durationSec =
+            Math.max(0.0, (nanoTimeSupplier.getAsLong() - openNanos) / 1_000_000_000.0);
+        recorder.recordClosedConnection(okAttrs);
+        recorder.recordClosedConnectionCount(okAttrs);
+        recorder.recordConnectionDuration(okAttrs, durationSec);
+      }
+    }
   }
 
   private Socket connectDirect(
@@ -753,17 +806,19 @@ class Connector {
   Runnable recordExternalConnectionOpen(
       ConnectionConfig config, ConnectionMetadata metadata, long startTimeNanos) {
     try {
+      long openTimeNanos = System.nanoTime();
       CloudSqlInstanceName instanceName = resolveInstanceNameForMetrics(config, metadata);
       String engine =
           metadata != null
               ? TelemetryConstants.detectDatabaseEngineType(metadata.getDatabaseVersion())
               : TelemetryConstants.UNKNOWN_VALUE;
-      MetricRecorder mr = telemetryManager.getRecorder(instanceName, engine);
+      // Never block Netty event-loop threads on first-time HTTP/gRPC telemetry init; prewarm()
+      // runs asynchronously on the connector executor.
+      MetricRecorder mr = telemetryManager.getRecorder(instanceName, engine, false);
       IpType effectiveIpType =
           (metadata != null && metadata.getResolvedIpType() != null)
               ? metadata.getResolvedIpType()
               : (config.getIpTypes().isEmpty() ? IpType.PUBLIC : config.getIpTypes().get(0));
-      long openTimeNanos = System.nanoTime();
       MetricAttributes okAttrs = MetricAttributes.success(config.getAuthType(), effectiveIpType);
       mr.recordOpenConnection(okAttrs);
       mr.recordConnectLatencies(
@@ -803,7 +858,7 @@ class Connector {
           metadata != null
               ? TelemetryConstants.detectDatabaseEngineType(metadata.getDatabaseVersion())
               : TelemetryConstants.UNKNOWN_VALUE;
-      MetricRecorder mr = telemetryManager.getRecorder(instanceName, engine);
+      MetricRecorder mr = telemetryManager.getRecorder(instanceName, engine, false);
       IpType effectiveIpType =
           (metadata != null && metadata.getResolvedIpType() != null)
               ? metadata.getResolvedIpType()

@@ -95,6 +95,7 @@ final class TelemetryManager {
   private final ConcurrentHashMap<String, MetricRecorder> recorders = new ConcurrentHashMap<>();
 
   private final Object initLock = new Object();
+  private final AtomicBoolean prewarmStarted = new AtomicBoolean(false);
   private final AtomicBoolean recorderErrorLogged = new AtomicBoolean(false);
   private volatile boolean initialized = false;
   private volatile boolean closed = false;
@@ -156,6 +157,24 @@ final class TelemetryManager {
     } else {
       this.enabled = true;
     }
+    if (this.enabled) {
+      prewarm();
+    }
+  }
+
+  /** Starts asynchronous telemetry initialization on the shared executor if enabled. */
+  void prewarm() {
+    if (!enabled || initialized || closed || executor == null || executor.isShutdown()) {
+      return;
+    }
+    if (!prewarmStarted.compareAndSet(false, true)) {
+      return;
+    }
+    try {
+      executor.execute(this::ensureInitialized);
+    } catch (RuntimeException ignored) {
+      // Executor rejected task; ensureInitialized() can still run on demand.
+    }
   }
 
   boolean isEnabled() {
@@ -173,6 +192,11 @@ final class TelemetryManager {
   }
 
   MetricRecorder getRecorder(CloudSqlInstanceName instanceName, String databaseEngineType) {
+    return getRecorder(instanceName, databaseEngineType, true);
+  }
+
+  MetricRecorder getRecorder(
+      CloudSqlInstanceName instanceName, String databaseEngineType, boolean allowBlockingInit) {
     if (!enabled || closed || instanceName == null) {
       return NullMetricRecorder.INSTANCE;
     }
@@ -211,7 +235,13 @@ final class TelemetryManager {
         return existing;
       }
 
-      ensureInitialized();
+      if (!initialized) {
+        if (!allowBlockingInit) {
+          prewarm();
+          return NullMetricRecorder.INSTANCE;
+        }
+        ensureInitialized();
+      }
       MetricServiceClient client = this.monitoringClient;
       if (client == null || closed) {
         return NullMetricRecorder.INSTANCE;
@@ -282,7 +312,7 @@ final class TelemetryManager {
     recorders.put(key, recorder);
   }
 
-  private void ensureInitialized() {
+  void ensureInitialized() {
     if (initialized || !enabled || closed) {
       return;
     }

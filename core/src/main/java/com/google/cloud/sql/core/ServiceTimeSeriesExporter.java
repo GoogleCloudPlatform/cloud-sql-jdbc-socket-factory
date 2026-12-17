@@ -226,10 +226,8 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
         break;
       }
     }
-    boolean isDeadline = grpcCode == Status.Code.DEADLINE_EXCEEDED;
     boolean isPermanent =
-        !isDeadline
-            && !(grpcCode == Status.Code.UNAUTHENTICATED && hasTimeoutCause)
+        !(grpcCode == Status.Code.UNAUTHENTICATED && hasTimeoutCause)
             && (grpcCode == Status.Code.PERMISSION_DENIED
                 || grpcCode == Status.Code.UNAUTHENTICATED
                 || grpcCode == Status.Code.NOT_FOUND

@@ -176,11 +176,15 @@ final class TelemetryConstants {
   }
 
   static boolean isDefaultUniverseEndpoint(String endpoint) {
-    if (endpoint == null || endpoint.trim().isEmpty()) {
+    if (endpoint == null) {
+      return true;
+    }
+    String trimmed = endpoint.trim();
+    if (trimmed.isEmpty()) {
       return true;
     }
     try {
-      String normalized = endpoint.contains("://") ? endpoint : "https://" + endpoint;
+      String normalized = trimmed.contains("://") ? trimmed : "https://" + trimmed;
       String host = new URI(normalized).getHost();
       if (host == null) {
         return false;
@@ -350,7 +354,11 @@ final class TelemetryConstants {
     }
   }
 
-  /** Classifies a dial error matching Go PR #1222 precedence. */
+  /**
+   * Classifies a dial error into {@code (connection_part, status)} by precedence: resource
+   * exhaustion, gRPC/HTTP status, DNS lookup, token refresh, user error, refresh failure, or
+   * unknown.
+   */
   static ClassifiedError classifyDialError(Throwable err, boolean isRefresh) {
     if (err == null) {
       return new ClassifiedError("", CONNECT_SUCCESS);
