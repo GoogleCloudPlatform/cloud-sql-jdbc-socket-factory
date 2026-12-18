@@ -28,6 +28,7 @@ import java.io.OutputStream;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.SocketException;
+import java.util.function.Consumer;
 
 class FallbackSocket extends Socket {
   @FunctionalInterface
@@ -38,6 +39,7 @@ class FallbackSocket extends Socket {
   private final Socket sqlDataSocket;
   private final FallbackSupplier fallbackSupplier;
   private final Runnable onFallback;
+  private final Consumer<Throwable> onFallbackError;
   private final ByteArrayOutputStream initialWrites = new ByteArrayOutputStream();
   private volatile Socket directSocket = null;
   private volatile boolean firstReadDone = false;
@@ -45,9 +47,18 @@ class FallbackSocket extends Socket {
   private final OutputStream out;
 
   FallbackSocket(Socket sqlDataSocket, FallbackSupplier fallbackSupplier, Runnable onFallback) {
+    this(sqlDataSocket, fallbackSupplier, onFallback, null);
+  }
+
+  FallbackSocket(
+      Socket sqlDataSocket,
+      FallbackSupplier fallbackSupplier,
+      Runnable onFallback,
+      Consumer<Throwable> onFallbackError) {
     this.sqlDataSocket = sqlDataSocket;
     this.fallbackSupplier = fallbackSupplier;
     this.onFallback = onFallback;
+    this.onFallbackError = onFallbackError;
     this.in = new FallbackInputStream();
     this.out = new FallbackOutputStream();
   }
@@ -273,6 +284,9 @@ class FallbackSocket extends Socket {
         synchronized (FallbackSocket.this) {
           if (!firstReadDone && isPreconditionFailed(e)) {
             onFallback.run();
+            if (onFallbackError != null) {
+              onFallbackError.accept(e);
+            }
             try {
               sqlDataSocket.close();
             } catch (IOException ignored) {
@@ -280,11 +294,20 @@ class FallbackSocket extends Socket {
             }
 
             Socket fallback = fallbackSupplier.get();
-            byte[] buffered = initialWrites.toByteArray();
-            initialWrites.reset();
-            if (buffered.length > 0) {
-              fallback.getOutputStream().write(buffered);
-              fallback.getOutputStream().flush();
+            try {
+              byte[] buffered = initialWrites.toByteArray();
+              initialWrites.reset();
+              if (buffered.length > 0) {
+                fallback.getOutputStream().write(buffered);
+                fallback.getOutputStream().flush();
+              }
+            } catch (IOException | RuntimeException writeErr) {
+              try {
+                fallback.close();
+              } catch (IOException suppressed) {
+                writeErr.addSuppressed(suppressed);
+              }
+              throw writeErr;
             }
             directSocket = fallback;
             firstReadDone = true;

@@ -43,6 +43,8 @@ public class ConnectionMetadata {
   private final String databaseVersion;
   private final SecurityProviderLibrary securityProviderLibrary;
   private final boolean sslContextSupportsPqc;
+  private final IpType resolvedIpType;
+  private final CloudSqlInstanceName instanceName;
 
   /** Construct an immutable ConnectionMetadata. */
   public ConnectionMetadata(
@@ -117,6 +119,56 @@ public class ConnectionMetadata {
       String databaseVersion,
       SecurityProviderLibrary securityProviderLibrary,
       boolean sslContextSupportsPqc) {
+    this(
+        preferredIpAddresses,
+        ipAddrs,
+        keyManagerFactory,
+        trustManagerFactory,
+        sslContext,
+        mdxProtocolSupport,
+        databaseVersion,
+        securityProviderLibrary,
+        sslContextSupportsPqc,
+        null);
+  }
+
+  ConnectionMetadata(
+      List<String> preferredIpAddresses,
+      Map<IpType, List<String>> ipAddrs,
+      KeyManagerFactory keyManagerFactory,
+      TrustManagerFactory trustManagerFactory,
+      SSLContext sslContext,
+      List<String> mdxProtocolSupport,
+      String databaseVersion,
+      SecurityProviderLibrary securityProviderLibrary,
+      boolean sslContextSupportsPqc,
+      IpType resolvedIpType) {
+    this(
+        preferredIpAddresses,
+        ipAddrs,
+        keyManagerFactory,
+        trustManagerFactory,
+        sslContext,
+        mdxProtocolSupport,
+        databaseVersion,
+        securityProviderLibrary,
+        sslContextSupportsPqc,
+        resolvedIpType,
+        null);
+  }
+
+  ConnectionMetadata(
+      List<String> preferredIpAddresses,
+      Map<IpType, List<String>> ipAddrs,
+      KeyManagerFactory keyManagerFactory,
+      TrustManagerFactory trustManagerFactory,
+      SSLContext sslContext,
+      List<String> mdxProtocolSupport,
+      String databaseVersion,
+      SecurityProviderLibrary securityProviderLibrary,
+      boolean sslContextSupportsPqc,
+      IpType resolvedIpType,
+      CloudSqlInstanceName instanceName) {
     this.preferredIpAddresses = preferredIpAddresses;
     this.ipAddrs = ipAddrs;
     this.keyManagerFactory = keyManagerFactory;
@@ -129,6 +181,8 @@ public class ConnectionMetadata {
             ? ConnectorConfig.DEFAULT_SECURITY_PROVIDER_LIBRARY
             : securityProviderLibrary;
     this.sslContextSupportsPqc = sslContextSupportsPqc;
+    this.resolvedIpType = resolvedIpType;
+    this.instanceName = instanceName;
   }
 
   /** Construct an immutable ConnectionMetadata (Deprecated). */
@@ -245,6 +299,14 @@ public class ConnectionMetadata {
 
   String getDatabaseVersion() {
     return databaseVersion;
+  }
+
+  IpType getResolvedIpType() {
+    return resolvedIpType;
+  }
+
+  CloudSqlInstanceName getInstanceName() {
+    return instanceName;
   }
 
   boolean isPostgres() {

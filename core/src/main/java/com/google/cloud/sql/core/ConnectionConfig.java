@@ -17,6 +17,7 @@
 package com.google.cloud.sql.core;
 
 import com.google.cloud.sql.AuthType;
+import com.google.cloud.sql.ComputePlatform;
 import com.google.cloud.sql.ConnectorConfig;
 import com.google.cloud.sql.IpType;
 import com.google.cloud.sql.RefreshStrategy;
@@ -63,6 +64,10 @@ public class ConnectionConfig {
       "cloudSqlSqlDataStreamTimeout";
   public static final String CLOUD_SQL_RESOURCE_EXHAUSTED_COOLDOWN_PERIOD_PROPERTY =
       "cloudSqlResourceExhaustedCooldownPeriod";
+  public static final String CLOUD_SQL_ENABLE_BUILTIN_METRICS_PROPERTY =
+      "cloudSqlEnableBuiltInMetrics";
+  public static final String CLOUD_SQL_APPLICATION_NAME_PROPERTY = "cloudSqlApplicationName";
+  public static final String CLOUD_SQL_COMPUTE_PLATFORM_PROPERTY = "cloudSqlComputePlatform";
 
   private final ConnectorConfig connectorConfig;
   private final String cloudSqlInstance;
@@ -179,6 +184,32 @@ public class ConnectionConfig {
       }
     }
 
+    final String enableBuiltInMetricsStr =
+        props.getProperty(ConnectionConfig.CLOUD_SQL_ENABLE_BUILTIN_METRICS_PROPERTY);
+    Boolean enableBuiltInMetrics = null;
+    if (enableBuiltInMetricsStr != null && !enableBuiltInMetricsStr.trim().isEmpty()) {
+      String trimmed = enableBuiltInMetricsStr.trim();
+      if ("true".equalsIgnoreCase(trimmed)) {
+        enableBuiltInMetrics = Boolean.TRUE;
+      } else if ("false".equalsIgnoreCase(trimmed)) {
+        enableBuiltInMetrics = Boolean.FALSE;
+      } else {
+        throw new IllegalArgumentException(
+            String.format(
+                "Invalid value for %s: %s. Valid values are true or false.",
+                ConnectionConfig.CLOUD_SQL_ENABLE_BUILTIN_METRICS_PROPERTY,
+                enableBuiltInMetricsStr));
+      }
+    }
+    final String applicationName =
+        props.getProperty(ConnectionConfig.CLOUD_SQL_APPLICATION_NAME_PROPERTY);
+    final String computePlatformStr =
+        props.getProperty(ConnectionConfig.CLOUD_SQL_COMPUTE_PLATFORM_PROPERTY);
+    ComputePlatform computePlatform = null;
+    if (computePlatformStr != null && !computePlatformStr.trim().isEmpty()) {
+      computePlatform = ComputePlatform.fromString(computePlatformStr);
+    }
+
     ConnectorConfig.Builder connectorConfigBuilder =
         new ConnectorConfig.Builder()
             .withTargetPrincipal(targetPrincipal)
@@ -189,7 +220,10 @@ public class ConnectionConfig {
             .withAdminQuotaProject(adminQuotaProject)
             .withUniverseDomain(universeDomain)
             .withRefreshStrategy(refreshStrategy)
-            .withSecurityProviderLibrary(securityProviderLibrary);
+            .withSecurityProviderLibrary(securityProviderLibrary)
+            .withEnableBuiltInMetrics(enableBuiltInMetrics)
+            .withApplicationName(applicationName)
+            .withComputePlatform(computePlatform);
 
     if (sqlDataEndpoint != null) {
       connectorConfigBuilder.withSqlDataEndpoint(sqlDataEndpoint);

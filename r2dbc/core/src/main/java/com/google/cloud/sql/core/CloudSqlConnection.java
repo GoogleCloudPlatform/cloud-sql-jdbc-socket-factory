@@ -32,11 +32,17 @@ import reactor.core.scheduler.Schedulers;
 public class CloudSqlConnection implements Connection {
   private final Connection delegate;
   private final ConnectionConfig config;
+  private final Runnable onClose;
 
   /** Creates an instance of Connection. */
   public CloudSqlConnection(ConnectionConfig config, Connection delegate) {
+    this(config, delegate, null);
+  }
+
+  CloudSqlConnection(ConnectionConfig config, Connection delegate, Runnable onClose) {
     this.config = config;
     this.delegate = delegate;
+    this.onClose = onClose;
   }
 
   @Override
@@ -56,7 +62,17 @@ public class CloudSqlConnection implements Connection {
 
   @Override
   public Publisher<Void> close() {
-    return delegate.close();
+    if (onClose == null) {
+      return delegate.close();
+    }
+    Publisher<Void> closePublisher;
+    try {
+      closePublisher = delegate.close();
+    } catch (Throwable err) {
+      onClose.run();
+      throw err;
+    }
+    return Mono.from(closePublisher).doFinally(signal -> onClose.run());
   }
 
   @Override
