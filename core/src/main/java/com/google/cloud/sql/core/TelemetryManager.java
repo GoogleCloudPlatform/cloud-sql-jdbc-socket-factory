@@ -46,8 +46,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -64,7 +66,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -119,22 +120,14 @@ final class TelemetryManager {
   TelemetryManager(
       ConnectorConfig config,
       CredentialFactory credentialFactory,
-      ScheduledExecutorService unusedSharedExecutor,
       String userAgent,
       String connectorVersion) {
-    this(
-        config,
-        credentialFactory,
-        unusedSharedExecutor,
-        userAgent,
-        connectorVersion,
-        System::getenv);
+    this(config, credentialFactory, userAgent, connectorVersion, System::getenv);
   }
 
   TelemetryManager(
       ConnectorConfig config,
       CredentialFactory credentialFactory,
-      ScheduledExecutorService unusedSharedExecutor,
       String userAgent,
       String connectorVersion,
       Function<String, String> envGetter) {
@@ -156,13 +149,13 @@ final class TelemetryManager {
 
     boolean isDefaultUniverse =
         TelemetryConstants.DEFAULT_UNIVERSE_DOMAIN.equals(effectiveUniverseDomain);
+    // Do not pre-trim before isDefaultUniverseEndpoint() so leading/trailing control chars (e.g.
+    // NUL/CR/LF) are caught by the raw control-char guard.
     boolean customAdminEndpoint =
         config.getAdminRootUrl() != null
-            && !config.getAdminRootUrl().trim().isEmpty()
             && !TelemetryConstants.isDefaultUniverseEndpoint(config.getAdminRootUrl());
     boolean customSqlDataEndpoint =
         config.getSqlDataEndpoint() != null
-            && !config.getSqlDataEndpoint().trim().isEmpty()
             && !TelemetryConstants.isDefaultUniverseEndpoint(config.getSqlDataEndpoint());
 
     if (isDefaultUniverse && (customAdminEndpoint || customSqlDataEndpoint)) {
@@ -385,9 +378,8 @@ final class TelemetryManager {
                       TelemetryConstants.DEFAULT_EXPORT_INTERVAL_MS));
     }
     if (closed) {
-      if (providers.remove(projectId, provider)) {
-        provider.shutdown();
-      }
+      providers.remove(projectId, provider);
+      provider.shutdown();
       return NullMetricRecorder.INSTANCE;
     }
 
@@ -443,12 +435,7 @@ final class TelemetryManager {
       }
 
       Function<String, String> metaOverride = metadataFetcherOverride;
-      Function<String, String> metaFetcher =
-          metaOverride != null ? metaOverride : TelemetryConstants::queryMetadata;
-      String zoneText = metaFetcher.apply(TelemetryConstants.METADATA_ZONE_URL);
-      boolean onGce = zoneText != null;
-
-      if (!verifyUniverseMatch(creds, onGce, metaOverride)) {
+      if (!verifyUniverseMatch(creds, metaOverride)) {
         return;
       }
 
@@ -456,6 +443,10 @@ final class TelemetryManager {
         return;
       }
 
+      Function<String, String> metaFetcher =
+          metaOverride != null ? metaOverride : TelemetryConstants::queryMetadata;
+      String zoneText = metaFetcher.apply(TelemetryConstants.METADATA_ZONE_URL);
+      boolean onGce = zoneText != null;
       this.clientUid = UUID.randomUUID().toString();
       this.clientRegion = TelemetryConstants.parseClientRegionFromZone(zoneText);
       if (config.getComputePlatform() != null) {
@@ -513,11 +504,11 @@ final class TelemetryManager {
   }
 
   private boolean verifyUniverseMatch(
-      GoogleCredentials creds, boolean onGce, Function<String, String> metaOverride) {
+      GoogleCredentials creds, Function<String, String> metaOverride) {
     if (creds == null) {
       return false;
     }
-    if (onGce || creds instanceof ComputeEngineCredentials) {
+    if (creds instanceof ComputeEngineCredentials) {
       String gceUniverse = TelemetryConstants.queryMetadataUniverseDomain(metaOverride);
       if (gceUniverse == null || !effectiveUniverseDomain.equals(gceUniverse)) {
         logger.debug(
@@ -528,26 +519,24 @@ final class TelemetryManager {
         return false;
       }
     }
-    if (!(creds instanceof ComputeEngineCredentials)) {
-      try {
-        String credUniverse = creds.getUniverseDomain();
-        if (credUniverse != null && !credUniverse.trim().isEmpty()) {
-          String normalizedCredUniverse = credUniverse.trim().toLowerCase(Locale.ROOT);
-          if (!effectiveUniverseDomain.equals(normalizedCredUniverse)) {
-            logger.debug(
-                "Built-in metrics disabled: credential universe '{}' does not match configured"
-                    + " universe '{}'",
-                TelemetryConstants.sanitizeForLog(normalizedCredUniverse),
-                TelemetryConstants.sanitizeForLog(effectiveUniverseDomain));
-            return false;
-          }
+    try {
+      String credUniverse = creds.getUniverseDomain();
+      if (credUniverse != null && !credUniverse.trim().isEmpty()) {
+        String normalizedCredUniverse = credUniverse.trim().toLowerCase(Locale.ROOT);
+        if (!effectiveUniverseDomain.equals(normalizedCredUniverse)) {
+          logger.debug(
+              "Built-in metrics disabled: credential universe '{}' does not match configured"
+                  + " universe '{}'",
+              TelemetryConstants.sanitizeForLog(normalizedCredUniverse),
+              TelemetryConstants.sanitizeForLog(effectiveUniverseDomain));
+          return false;
         }
-      } catch (IOException err) {
-        logger.debug(
-            "Built-in metrics disabled: failed to verify credential universe domain: {}",
-            TelemetryConstants.singleLine(err));
-        return false;
       }
+    } catch (IOException err) {
+      logger.debug(
+          "Built-in metrics disabled: failed to verify credential universe domain: {}",
+          TelemetryConstants.singleLine(err));
+      return false;
     }
     return true;
   }
@@ -559,13 +548,16 @@ final class TelemetryManager {
     synchronized (stateLock) {
       if (closed) {
         discardPublished = true;
+        toResolve = new ArrayList<>(pendingRecorders);
+        pendingRecorders.clear();
       } else {
         this.monitoringClient = clientToPublish;
         this.reaperFuture = reaperToPublish;
+        // Keep pendingRecorders populated until each entry finishes replaying so a concurrent
+        // shutdown() observes hasPending == true and waits for initFuture before flushing.
+        toResolve = new ArrayList<>(pendingRecorders);
       }
       this.initialized = true;
-      toResolve = new ArrayList<>(pendingRecorders);
-      pendingRecorders.clear();
     }
     if (discardPublished) {
       if (reaperToPublish != null) {
@@ -583,17 +575,21 @@ final class TelemetryManager {
         if (this.monitoringClient == null || closed) {
           recorders.remove(pr.key, pr);
           pr.resolve(NullMetricRecorder.INSTANCE);
-          continue;
+        } else {
+          MetricRecorder real = createRealRecorderForPending(pr);
+          recorders.replace(pr.key, pr, real);
+          pr.resolve(real);
         }
-        MetricRecorder real = createRealRecorderForPending(pr);
-        recorders.replace(pr.key, pr, real);
-        pr.resolve(real);
       } catch (Throwable err) {
         if (err instanceof VirtualMachineError) {
           throw (VirtualMachineError) err;
         }
         recorders.remove(pr.key, pr);
         pr.resolve(NullMetricRecorder.INSTANCE);
+      } finally {
+        synchronized (stateLock) {
+          pendingRecorders.remove(pr);
+        }
       }
     }
   }
@@ -626,9 +622,8 @@ final class TelemetryManager {
                       TelemetryConstants.DEFAULT_EXPORT_INTERVAL_MS));
     }
     if (closed) {
-      if (providers.remove(projectId, provider)) {
-        provider.shutdown();
-      }
+      providers.remove(projectId, provider);
+      provider.shutdown();
       return NullMetricRecorder.INSTANCE;
     }
     return provider.createRecorder(
@@ -680,15 +675,18 @@ final class TelemetryManager {
     final long shutdownDeadlineNanos =
         System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TelemetryConstants.SHUTDOWN_TIMEOUT_MS);
 
-    // If async initialization is nearly complete and buffered early metrics exist, wait briefly
-    // so they can replay onto real providers before final flush.
+    // If async initialization (or PendingRecorder replay) is still in flight and buffered early
+    // metrics exist, wait within the shutdown budget so they replay onto real providers before
+    // final flush.
     if (enabled && !initFuture.isDone()) {
       boolean hasPending;
       synchronized (stateLock) {
         hasPending = !pendingRecorders.isEmpty();
       }
       if (hasPending) {
-        awaitInitialization(Math.min(500L, TelemetryConstants.SHUTDOWN_TIMEOUT_MS));
+        long remainingMs =
+            Math.max(1L, TimeUnit.NANOSECONDS.toMillis(shutdownDeadlineNanos - System.nanoTime()));
+        awaitInitialization(Math.min(TelemetryConstants.INIT_WAIT_TIMEOUT_MS, remainingMs));
       }
     }
 
@@ -774,7 +772,7 @@ final class TelemetryManager {
     }
   }
 
-  /** Owns one OTel SdkMeterProvider per GCP project, scheduled on the shared executor. */
+  /** Owns one OTel SdkMeterProvider per GCP project, scheduled on the telemetry executor. */
   static final class ProjectProvider {
     private static final AttributeKey<String> ATTR_RESOURCE_CONTAINER =
         AttributeKey.stringKey(TelemetryConstants.RESOURCE_CONTAINER);
@@ -914,7 +912,7 @@ final class TelemetryManager {
       try {
         builder.setExemplarFilter(ExemplarFilter.alwaysOff());
       } catch (LinkageError ignored) {
-        // ExemplarFilter was added in OpenTelemetry SDK 1.27+.
+        // ExemplarFilter was stabilized in OpenTelemetry SDK 1.56.0.
       }
     }
 
@@ -1004,24 +1002,35 @@ final class TelemetryManager {
 
       @Override
       public void recordOpenConnection(MetricAttributes attrs) {
-        safeRecord(
-            "recordOpenConnection", () -> openConnections.add(1L, baseAttributes(attrs).build()));
+        addOpenConnections(attrs, 1L);
       }
 
       @Override
       public void recordClosedConnection(MetricAttributes attrs) {
+        addOpenConnections(attrs, -1L);
+      }
+
+      @Override
+      public void addOpenConnections(MetricAttributes attrs, long delta) {
         safeRecord(
-            "recordClosedConnection",
-            () -> openConnections.add(-1L, baseAttributes(attrs).build()));
+            "addOpenConnections", () -> openConnections.add(delta, baseAttributes(attrs).build()));
       }
 
       @Override
       public void recordClosedConnectionCount(MetricAttributes attrs) {
+        addClosedConnectionCount(attrs, 1L);
+      }
+
+      @Override
+      public void addClosedConnectionCount(MetricAttributes attrs, long count) {
+        if (count <= 0L) {
+          return;
+        }
         safeRecord(
-            "recordClosedConnectionCount",
+            "addClosedConnectionCount",
             () ->
                 closedConnectionCount.add(
-                    1L, baseAttributes(attrs).put(ATTR_STATUS, attrs.getDialStatus()).build()));
+                    count, baseAttributes(attrs).put(ATTR_STATUS, attrs.getDialStatus()).build()));
       }
 
       @Override
@@ -1042,11 +1051,19 @@ final class TelemetryManager {
 
       @Override
       public void recordOpenConnectionCount(MetricAttributes attrs) {
+        addOpenConnectionCount(attrs, 1L);
+      }
+
+      @Override
+      public void addOpenConnectionCount(MetricAttributes attrs, long count) {
+        if (count <= 0L) {
+          return;
+        }
         safeRecord(
-            "recordOpenConnectionCount",
+            "addOpenConnectionCount",
             () ->
                 openConnectionCount.add(
-                    1L,
+                    count,
                     baseAttributes(attrs)
                         .put(ATTR_CONNECTION_PART, attrs.getConnectionPart())
                         .put(ATTR_STATUS, attrs.getAttemptStatus())
@@ -1056,16 +1073,32 @@ final class TelemetryManager {
   }
 
   /**
-   * Bounded non-blocking buffer used for connections opened before async telemetry initialization
-   * finishes (for example startup-pooled R2DBC connections), replaying buffered events onto the
-   * real {@link ProjectProvider.InstanceRecorder} once ready.
+   * Non-blocking aggregator used for connections opened before async telemetry initialization
+   * finishes. Aggregates net {@code open_connections} deltas and monotonic counters losslessly in
+   * small cardinality-bounded maps (never dropping open/close deltas), caps raw histogram samples,
+   * and replays under {@code lock} before publishing {@code delegate} so concurrent closes cannot
+   * overtake buffered opens.
    */
   private static final class PendingRecorder implements MetricRecorder {
+    private static final class HistogramSample {
+      final MetricAttributes attrs;
+      final double value;
+
+      HistogramSample(MetricAttributes attrs, double value) {
+        this.attrs = attrs;
+        this.value = value;
+      }
+    }
+
     final String key;
     final CloudSqlInstanceName instanceName;
     final String databaseEngine;
     private final Object lock = new Object();
-    private final List<Consumer<MetricRecorder>> buffered = new ArrayList<>();
+    private final Map<MetricAttributes, Long> openConnectionDeltas = new HashMap<>();
+    private final Map<MetricAttributes, Long> openConnectionCounts = new HashMap<>();
+    private final Map<MetricAttributes, Long> closedConnectionCounts = new HashMap<>();
+    private final List<HistogramSample> connectLatencySamples = new ArrayList<>();
+    private final List<HistogramSample> connectionDurationSamples = new ArrayList<>();
     private boolean resolved = false;
     private volatile MetricRecorder delegate = null;
 
@@ -1076,39 +1109,37 @@ final class TelemetryManager {
     }
 
     void resolve(MetricRecorder target) {
-      List<Consumer<MetricRecorder>> toReplay;
       synchronized (lock) {
         if (resolved) {
           return;
         }
         resolved = true;
-        delegate = target;
-        toReplay = new ArrayList<>(buffered);
-        buffered.clear();
-      }
-      if (target != NullMetricRecorder.INSTANCE) {
-        for (Consumer<MetricRecorder> event : toReplay) {
-          event.accept(target);
-        }
-      }
-    }
-
-    private void record(Consumer<MetricRecorder> fn) {
-      MetricRecorder current = delegate;
-      if (current != null) {
-        fn.accept(current);
-        return;
-      }
-      synchronized (lock) {
-        current = delegate;
-        if (current == null) {
-          if (!resolved && buffered.size() < TelemetryConstants.MAX_PENDING_EVENTS_PER_RECORDER) {
-            buffered.add(fn);
+        if (target != NullMetricRecorder.INSTANCE) {
+          for (Map.Entry<MetricAttributes, Long> entry : openConnectionDeltas.entrySet()) {
+            target.addOpenConnections(entry.getKey(), entry.getValue());
           }
-          return;
+          for (Map.Entry<MetricAttributes, Long> entry : openConnectionCounts.entrySet()) {
+            target.addOpenConnectionCount(entry.getKey(), entry.getValue());
+          }
+          for (Map.Entry<MetricAttributes, Long> entry : closedConnectionCounts.entrySet()) {
+            target.addClosedConnectionCount(entry.getKey(), entry.getValue());
+          }
+          for (HistogramSample sample : connectLatencySamples) {
+            target.recordConnectLatencies(sample.attrs, sample.value);
+          }
+          for (HistogramSample sample : connectionDurationSamples) {
+            target.recordConnectionDuration(sample.attrs, sample.value);
+          }
         }
+        openConnectionDeltas.clear();
+        openConnectionCounts.clear();
+        closedConnectionCounts.clear();
+        connectLatencySamples.clear();
+        connectionDurationSamples.clear();
+        // Publish delegate only after replay completes inside lock so concurrent closes never
+        // overtake buffered opens.
+        delegate = target;
       }
-      fn.accept(current);
     }
 
     @Override
@@ -1127,32 +1158,128 @@ final class TelemetryManager {
 
     @Override
     public void recordOpenConnection(MetricAttributes attrs) {
-      record(r -> r.recordOpenConnection(attrs));
+      addOpenConnections(attrs, 1L);
     }
 
     @Override
     public void recordClosedConnection(MetricAttributes attrs) {
-      record(r -> r.recordClosedConnection(attrs));
+      addOpenConnections(attrs, -1L);
+    }
+
+    @Override
+    public void addOpenConnections(MetricAttributes attrs, long delta) {
+      MetricRecorder current = delegate;
+      if (current != null) {
+        current.addOpenConnections(attrs, delta);
+        return;
+      }
+      synchronized (lock) {
+        current = delegate;
+        if (current == null) {
+          if (!resolved) {
+            MetricAttributes baseKey =
+                MetricAttributes.success(attrs.getAuthType(), attrs.getIpType());
+            openConnectionDeltas.merge(baseKey, delta, Long::sum);
+          }
+          return;
+        }
+      }
+      current.addOpenConnections(attrs, delta);
     }
 
     @Override
     public void recordClosedConnectionCount(MetricAttributes attrs) {
-      record(r -> r.recordClosedConnectionCount(attrs));
+      addClosedConnectionCount(attrs, 1L);
+    }
+
+    @Override
+    public void addClosedConnectionCount(MetricAttributes attrs, long count) {
+      if (count <= 0L) {
+        return;
+      }
+      MetricRecorder current = delegate;
+      if (current != null) {
+        current.addClosedConnectionCount(attrs, count);
+        return;
+      }
+      synchronized (lock) {
+        current = delegate;
+        if (current == null) {
+          if (!resolved) {
+            closedConnectionCounts.merge(attrs, count, Long::sum);
+          }
+          return;
+        }
+      }
+      current.addClosedConnectionCount(attrs, count);
     }
 
     @Override
     public void recordConnectLatencies(MetricAttributes attrs, double latencyMs) {
-      record(r -> r.recordConnectLatencies(attrs, latencyMs));
+      MetricRecorder current = delegate;
+      if (current != null) {
+        current.recordConnectLatencies(attrs, latencyMs);
+        return;
+      }
+      synchronized (lock) {
+        current = delegate;
+        if (current == null) {
+          if (!resolved
+              && connectLatencySamples.size() < TelemetryConstants.MAX_PENDING_HISTOGRAM_SAMPLES) {
+            connectLatencySamples.add(new HistogramSample(attrs, latencyMs));
+          }
+          return;
+        }
+      }
+      current.recordConnectLatencies(attrs, latencyMs);
     }
 
     @Override
     public void recordConnectionDuration(MetricAttributes attrs, double durationSec) {
-      record(r -> r.recordConnectionDuration(attrs, durationSec));
+      MetricRecorder current = delegate;
+      if (current != null) {
+        current.recordConnectionDuration(attrs, durationSec);
+        return;
+      }
+      synchronized (lock) {
+        current = delegate;
+        if (current == null) {
+          if (!resolved
+              && connectionDurationSamples.size()
+                  < TelemetryConstants.MAX_PENDING_HISTOGRAM_SAMPLES) {
+            connectionDurationSamples.add(new HistogramSample(attrs, durationSec));
+          }
+          return;
+        }
+      }
+      current.recordConnectionDuration(attrs, durationSec);
     }
 
     @Override
     public void recordOpenConnectionCount(MetricAttributes attrs) {
-      record(r -> r.recordOpenConnectionCount(attrs));
+      addOpenConnectionCount(attrs, 1L);
+    }
+
+    @Override
+    public void addOpenConnectionCount(MetricAttributes attrs, long count) {
+      if (count <= 0L) {
+        return;
+      }
+      MetricRecorder current = delegate;
+      if (current != null) {
+        current.addOpenConnectionCount(attrs, count);
+        return;
+      }
+      synchronized (lock) {
+        current = delegate;
+        if (current == null) {
+          if (!resolved) {
+            openConnectionCounts.merge(attrs, count, Long::sum);
+          }
+          return;
+        }
+      }
+      current.addOpenConnectionCount(attrs, count);
     }
   }
 
@@ -1192,7 +1319,7 @@ final class TelemetryManager {
 
     @Override
     public void shutdown() {
-      // No-op: lifecycle is owned by InternalConnectorRegistry, not PeriodicMetricReader.
+      // No-op: lifecycle is owned by TelemetryManager, not PeriodicMetricReader.
     }
 
     @Override

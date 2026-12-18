@@ -157,7 +157,6 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
         new TelemetryManager(
             new ConnectorConfig.Builder().build(),
             new StubCredentialFactory(),
-            defaultExecutor,
             "ua",
             "1.31.3",
             k -> null);
@@ -167,7 +166,6 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
         new TelemetryManager(
             new ConnectorConfig.Builder().withEnableBuiltInMetrics(false).build(),
             new StubCredentialFactory(),
-            defaultExecutor,
             "ua",
             "1.31.3",
             k -> null);
@@ -177,7 +175,6 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
         new TelemetryManager(
             new ConnectorConfig.Builder().withUniverseDomain("s3nsapis.fr").build(),
             new StubCredentialFactory(),
-            defaultExecutor,
             "ua",
             "1.31.3",
             k -> null);
@@ -187,7 +184,6 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
         new TelemetryManager(
             new ConnectorConfig.Builder().build(),
             new StubCredentialFactory(),
-            defaultExecutor,
             "ua",
             "1.31.3",
             k -> "GOOGLE_CLOUD_UNIVERSE_DOMAIN".equals(k) ? "s3nsapis.fr" : null);
@@ -200,7 +196,6 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
                 .withEnableBuiltInMetrics(true)
                 .build(),
             new StubCredentialFactory(),
-            defaultExecutor,
             "ua",
             "1.31.3",
             k -> null);
@@ -210,7 +205,6 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
         new TelemetryManager(
             new ConnectorConfig.Builder().withAdminRootUrl("https://custom.example.com/").build(),
             new StubCredentialFactory(),
-            defaultExecutor,
             "ua",
             "1.31.3",
             k -> null);
@@ -223,7 +217,6 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
                 .withEnableBuiltInMetrics(true)
                 .build(),
             new StubCredentialFactory(),
-            defaultExecutor,
             "ua",
             "1.31.3",
             k -> null);
@@ -236,11 +229,34 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
                 .withEnableBuiltInMetrics(true)
                 .build(),
             new StubCredentialFactory(),
-            defaultExecutor,
             "ua",
             "1.31.3",
             k -> null);
     assertThat(customSqlDataOff.isEnabled()).isFalse();
+
+    TelemetryManager controlCharAdminRootOff =
+        new TelemetryManager(
+            new ConnectorConfig.Builder()
+                .withAdminRootUrl("\0")
+                .withEnableBuiltInMetrics(true)
+                .build(),
+            new StubCredentialFactory(),
+            "ua",
+            "1.31.3",
+            k -> null);
+    assertThat(controlCharAdminRootOff.isEnabled()).isFalse();
+
+    TelemetryManager controlCharSqlDataOff =
+        new TelemetryManager(
+            new ConnectorConfig.Builder()
+                .withSqlDataEndpoint("https://sqladmin.googleapis.com/\0foo")
+                .withEnableBuiltInMetrics(true)
+                .build(),
+            new StubCredentialFactory(),
+            "ua",
+            "1.31.3",
+            k -> null);
+    assertThat(controlCharSqlDataOff.isEnabled()).isFalse();
 
     TelemetryManager tpcCustomEndpointExplicitOn =
         new TelemetryManager(
@@ -250,7 +266,6 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
                 .withEnableBuiltInMetrics(true)
                 .build(),
             new StubCredentialFactory(),
-            defaultExecutor,
             "ua",
             "1.31.3",
             k -> null);
@@ -262,7 +277,6 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
                 .withAdminRootUrl("https://sqladmin.googleapis.com/")
                 .build(),
             new StubCredentialFactory(),
-            defaultExecutor,
             "ua",
             "1.31.3",
             k -> null);
@@ -275,6 +289,8 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
     customEndpointOff.shutdown();
     customEndpointExplicitOn.shutdown();
     customSqlDataOff.shutdown();
+    controlCharAdminRootOff.shutdown();
+    controlCharSqlDataOff.shutdown();
     tpcCustomEndpointExplicitOn.shutdown();
     googleapisEndpointOn.shutdown();
   }

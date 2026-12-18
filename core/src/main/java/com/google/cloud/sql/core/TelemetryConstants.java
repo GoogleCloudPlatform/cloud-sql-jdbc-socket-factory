@@ -49,6 +49,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.regex.Matcher;
@@ -153,12 +156,13 @@ final class TelemetryConstants {
   static final long INIT_WAIT_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(2);
   static final long EXPORT_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(15);
   static final int METADATA_TIMEOUT_MS = 2000;
+  static final long METADATA_TRANSIENT_FAILURE_TTL_MS = TimeUnit.SECONDS.toMillis(30);
   static final int MAX_METADATA_RESPONSE_BYTES = 4096;
   static final int MAX_BATCH_WRITE = 200;
   static final int MAX_INBOUND_METADATA_SIZE = 16 * 1024;
   static final int MAX_PROJECT_PROVIDERS = 32;
   static final int MAX_PENDING_RECORDERS = 32;
-  static final int MAX_PENDING_EVENTS_PER_RECORDER = 256;
+  static final int MAX_PENDING_HISTOGRAM_SAMPLES = 256;
 
   static final long PERMANENT_EXPORT_ERROR_INITIAL_BACKOFF_MS = TimeUnit.MINUTES.toMillis(10);
   static final long PERMANENT_EXPORT_ERROR_MAX_BACKOFF_MS = TimeUnit.HOURS.toMillis(1);
@@ -179,18 +183,46 @@ final class TelemetryConstants {
       Pattern.compile(
           "\u001B(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)|.)");
   private static final Pattern CONTROL_CHARS_PATTERN =
-      Pattern.compile("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F-\\x9F]");
-  private static final ConcurrentHashMap<String, MetadataResponse> METADATA_RESPONSE_CACHE =
+      Pattern.compile("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F-\\x9F\\u2028\\u2029]");
+  private static final ConcurrentHashMap<String, CachedMetadata> METADATA_RESPONSE_CACHE =
       new ConcurrentHashMap<>();
 
   static final class MetadataResponse {
     final int statusCode;
     final String body;
+    final boolean hasGoogleFlavor;
 
-    MetadataResponse(int statusCode, String body) {
+    MetadataResponse(int statusCode, String body, boolean hasGoogleFlavor) {
       this.statusCode = statusCode;
       this.body = body;
+      this.hasGoogleFlavor = hasGoogleFlavor;
     }
+  }
+
+  private static final class CachedMetadata {
+    final MetadataResponse response;
+    final boolean permanent;
+    final long expiresAtNanos;
+
+    CachedMetadata(MetadataResponse response, boolean permanent, long expiresAtNanos) {
+      this.response = response;
+      this.permanent = permanent;
+      this.expiresAtNanos = expiresAtNanos;
+    }
+
+    boolean isFresh(long nowNanos) {
+      return permanent || (nowNanos - expiresAtNanos < 0L);
+    }
+  }
+
+  private static final class MetadataWatchdog {
+    static final ScheduledExecutorService EXECUTOR =
+        Executors.newSingleThreadScheduledExecutor(
+            r -> {
+              Thread t = new Thread(r, "cloud-sql-metadata-watchdog");
+              t.setDaemon(true);
+              return t;
+            });
   }
 
   static void resetMetadataCacheForTests() {
@@ -302,35 +334,62 @@ final class TelemetryConstants {
   }
 
   static MetadataResponse queryMetadataResponse(String urlStr) {
-    return METADATA_RESPONSE_CACHE.computeIfAbsent(
-        urlStr, TelemetryConstants::fetchMetadataUncached);
+    long nowNanos = System.nanoTime();
+    CachedMetadata cached = METADATA_RESPONSE_CACHE.get(urlStr);
+    if (cached != null && cached.isFresh(nowNanos)) {
+      return cached.response;
+    }
+    // Perform HTTP probe outside ConcurrentHashMap lock so concurrent lookups are never blocked.
+    MetadataResponse fetched = fetchMetadataUncached(urlStr);
+    boolean permanent =
+        fetched.hasGoogleFlavor && (fetched.statusCode == 200 || fetched.statusCode == 404);
+    long expiresAt =
+        permanent
+            ? 0L
+            : System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(METADATA_TRANSIENT_FAILURE_TTL_MS);
+    METADATA_RESPONSE_CACHE.put(urlStr, new CachedMetadata(fetched, permanent, expiresAt));
+    return fetched;
   }
 
   private static MetadataResponse fetchMetadataUncached(String urlStr) {
     HttpURLConnection conn = null;
+    ScheduledFuture<?> watchdog = null;
     long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(METADATA_TIMEOUT_MS);
     try {
       URL url = new URL(urlStr);
-      conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
-      conn.setInstanceFollowRedirects(false);
-      conn.setConnectTimeout(METADATA_TIMEOUT_MS);
-      conn.setReadTimeout(METADATA_TIMEOUT_MS);
-      conn.setRequestProperty("Metadata-Flavor", "Google");
-      int status = conn.getResponseCode();
-      if (!"Google".equals(conn.getHeaderField("Metadata-Flavor"))) {
-        return new MetadataResponse(-1, null);
+      final HttpURLConnection connection = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+      conn = connection;
+      connection.setInstanceFollowRedirects(false);
+      connection.setConnectTimeout(METADATA_TIMEOUT_MS);
+      connection.setReadTimeout(METADATA_TIMEOUT_MS);
+      connection.setRequestProperty("Metadata-Flavor", "Google");
+      // OpenJDK HttpURLConnection ignores setReadTimeout() after stream open; enforce a true
+      // wall-clock deadline across connect, headers, and body reads with a daemon watchdog.
+      watchdog =
+          MetadataWatchdog.EXECUTOR.schedule(
+              () -> {
+                try {
+                  connection.disconnect();
+                } catch (RuntimeException ignored) {
+                  // Best-effort abort.
+                }
+              },
+              METADATA_TIMEOUT_MS,
+              TimeUnit.MILLISECONDS);
+      int status = connection.getResponseCode();
+      boolean googleFlavor = "Google".equals(connection.getHeaderField("Metadata-Flavor"));
+      if (!googleFlavor) {
+        return new MetadataResponse(-1, null, false);
       }
       if (status == 200) {
-        try (InputStream in = conn.getInputStream()) {
+        try (InputStream in = connection.getInputStream()) {
           ByteArrayOutputStream out = new ByteArrayOutputStream();
           byte[] buf = new byte[512];
           int remaining = MAX_METADATA_RESPONSE_BYTES;
           while (remaining > 0) {
-            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
-            if (remainingMs <= 0L) {
-              return new MetadataResponse(-1, null);
+            if (deadlineNanos - System.nanoTime() <= 0L) {
+              return new MetadataResponse(-1, null, false);
             }
-            conn.setReadTimeout((int) Math.min(METADATA_TIMEOUT_MS, remainingMs));
             int n = in.read(buf, 0, Math.min(buf.length, remaining));
             if (n == -1) {
               break;
@@ -344,14 +403,17 @@ final class TelemetryConstants {
             body = body.substring(0, newline);
           }
           String trimmed = body.trim();
-          return new MetadataResponse(status, trimmed.isEmpty() ? null : trimmed);
+          return new MetadataResponse(status, trimmed.isEmpty() ? null : trimmed, true);
         }
       }
-      return new MetadataResponse(status, null);
+      return new MetadataResponse(status, null, true);
     } catch (Exception ignored) {
       // Off-GCP or metadata unreachable.
-      return new MetadataResponse(-1, null);
+      return new MetadataResponse(-1, null, false);
     } finally {
+      if (watchdog != null) {
+        watchdog.cancel(false);
+      }
       if (conn != null) {
         conn.disconnect();
       }
@@ -367,7 +429,7 @@ final class TelemetryConstants {
     if (metadataFetcherOverride != null) {
       String overridden = metadataFetcherOverride.apply(METADATA_UNIVERSE_URL);
       if (overridden == null) {
-        return DEFAULT_UNIVERSE_DOMAIN;
+        return null;
       }
       String trimmed = overridden.trim().toLowerCase(Locale.ROOT);
       return trimmed.isEmpty() ? null : trimmed;
@@ -376,7 +438,7 @@ final class TelemetryConstants {
     if (resp.statusCode == 200 && resp.body != null && !resp.body.isEmpty()) {
       return resp.body.trim().toLowerCase(Locale.ROOT);
     }
-    if (resp.statusCode == 404) {
+    if (resp.statusCode == 404 && resp.hasGoogleFlavor) {
       return DEFAULT_UNIVERSE_DOMAIN;
     }
     return null;

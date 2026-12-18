@@ -53,6 +53,8 @@ import com.google.monitoring.v3.TimeSeries;
 import com.google.protobuf.Any;
 import com.google.protobuf.Empty;
 import com.google.rpc.ErrorInfo;
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -64,6 +66,7 @@ import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.sdk.common.InstrumentationScopeInfo;
 import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
+import io.opentelemetry.sdk.metrics.data.LongPointData;
 import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.metrics.internal.data.ImmutableLongPointData;
 import io.opentelemetry.sdk.metrics.internal.data.ImmutableMetricData;
@@ -109,17 +112,27 @@ public class TelemetryTest {
 
   private static final class FakeMetricService extends MetricServiceGrpc.MetricServiceImplBase {
     final List<CreateTimeSeriesRequest> requests = new CopyOnWriteArrayList<>();
+    final List<Long> observedDeadlinesRemainingMs = new CopyOnWriteArrayList<>();
     final AtomicReference<Status> nextError = new AtomicReference<>();
+    final AtomicReference<Runnable> onRequest = new AtomicReference<>();
 
     @Override
     public void createServiceTimeSeries(
         CreateTimeSeriesRequest request, StreamObserver<Empty> responseObserver) {
+      Deadline deadline = Context.current().getDeadline();
+      if (deadline != null) {
+        observedDeadlinesRemainingMs.add(deadline.timeRemaining(TimeUnit.MILLISECONDS));
+      }
       Status err = nextError.get();
       if (err != null) {
         responseObserver.onError(err.asRuntimeException());
         return;
       }
       requests.add(request);
+      Runnable hook = onRequest.get();
+      if (hook != null) {
+        hook.run();
+      }
       responseObserver.onNext(Empty.getDefaultInstance());
       responseObserver.onCompleted();
     }
@@ -810,7 +823,6 @@ public class TelemetryTest {
         new TelemetryManager(
             new ConnectorConfig.Builder().build(),
             new StubCredentialFactory(),
-            executor,
             "ua",
             "1.31.3",
             k -> null);
@@ -923,7 +935,9 @@ public class TelemetryTest {
 
   @Test
   public void testSanitizeForLogAndClientRegionValidation() {
-    assertThat(TelemetryConstants.sanitizeForLog("bad\r\n\u001B[31minjected\u001B[0m\u0007text"))
+    assertThat(
+            TelemetryConstants.sanitizeForLog(
+                "bad\r\n\u001B[31minjected\u001B[0m\u0007\u2028\u2029text"))
         .isEqualTo("bad injectedtext");
     assertThat(TelemetryConstants.parseClientRegionFromZone("../evil-a")).isEqualTo("unknown");
     assertThat(TelemetryConstants.parseClientRegionFromZone("us_central1-a")).isEqualTo("unknown");
@@ -1006,7 +1020,6 @@ public class TelemetryTest {
         new TelemetryManager(
             cfg,
             new StubCredentialFactory(),
-            executor,
             "cloud-sql-java-connector/1.31.3",
             "1.31.3",
             k -> null);
@@ -1137,7 +1150,6 @@ public class TelemetryTest {
         new TelemetryManager(
             new ConnectorConfig.Builder().withApplicationName("r2dbc-startup").build(),
             new StubCredentialFactory(),
-            executor,
             "ua",
             "1.31.3",
             k -> null);
@@ -1155,15 +1167,15 @@ public class TelemetryTest {
     earlyRecorder.recordClosedConnectionCount(ok);
     earlyRecorder.recordConnectionDuration(ok, 2.5);
 
-    // Release initGate and shut down -> buffered metrics must replay and export all 5 metrics.
+    // Release initGate and shut down -> buffered metrics must replay and export all 5 metrics once.
     initGate.countDown();
     manager.awaitInitialization(5000L);
     manager.shutdown();
 
-    Map<String, TimeSeries> byType = new HashMap<>();
+    Map<String, List<TimeSeries>> byType = new HashMap<>();
     for (CreateTimeSeriesRequest req : fakeService.requests) {
       for (TimeSeries ts : req.getTimeSeriesList()) {
-        byType.put(ts.getMetric().getType(), ts);
+        byType.computeIfAbsent(ts.getMetric().getType(), k -> new ArrayList<>()).add(ts);
       }
     }
     assertThat(byType.keySet())
@@ -1173,13 +1185,213 @@ public class TelemetryTest {
             "cloudsql.googleapis.com/client/connector/open_connections",
             "cloudsql.googleapis.com/client/connector/closed_connection_count",
             "cloudsql.googleapis.com/client/connector/connection_durations");
+    for (Map.Entry<String, List<TimeSeries>> entry : byType.entrySet()) {
+      assertThat(entry.getValue()).hasSize(1);
+    }
     assertThat(
             byType
                 .get("cloudsql.googleapis.com/client/connector/open_connections")
+                .get(0)
                 .getPoints(0)
                 .getValue()
                 .getInt64Value())
         .isEqualTo(0L);
+    assertThat(
+            byType
+                .get("cloudsql.googleapis.com/client/connector/open_connection_count")
+                .get(0)
+                .getPoints(0)
+                .getValue()
+                .getInt64Value())
+        .isEqualTo(1L);
+    assertThat(
+            byType
+                .get("cloudsql.googleapis.com/client/connector/closed_connection_count")
+                .get(0)
+                .getPoints(0)
+                .getValue()
+                .getInt64Value())
+        .isEqualTo(1L);
+    assertThat(
+            byType
+                .get("cloudsql.googleapis.com/client/connector/connect_latencies")
+                .get(0)
+                .getPoints(0)
+                .getValue()
+                .getDistributionValue()
+                .getCount())
+        .isEqualTo(1L);
+    assertThat(
+            byType
+                .get("cloudsql.googleapis.com/client/connector/connection_durations")
+                .get(0)
+                .getPoints(0)
+                .getValue()
+                .getDistributionValue()
+                .getCount())
+        .isEqualTo(1L);
+  }
+
+  @Test
+  public void testPendingRecorderHighVolumeOverflowPreservesOpenConnectionsBalance()
+      throws Exception {
+    CountDownLatch initGate = new CountDownLatch(1);
+    TelemetryManager.clientFactoryOverride =
+        (creds, universeDomain, quotaProject, userAgent) -> {
+          try {
+            initGate.await(5, TimeUnit.SECONDS);
+          } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+          }
+          return metricClient;
+        };
+    TelemetryManager.metadataFetcherOverride = url -> null;
+
+    TelemetryManager manager =
+        new TelemetryManager(
+            new ConnectorConfig.Builder().withApplicationName("high-volume-startup").build(),
+            new StubCredentialFactory(),
+            "ua",
+            "1.31.3",
+            k -> null);
+    CloudSqlInstanceName instanceName = new CloudSqlInstanceName("my-proj:us-central1:my-inst");
+    MetricAttributes ok = MetricAttributes.success(AuthType.PASSWORD, IpType.PUBLIC);
+
+    MetricRecorder earlyRecorder =
+        manager.getRecorder(instanceName, TelemetryConstants.ENGINE_POSTGRESQL, false);
+
+    // Perform 300 cold opens while async init is still in flight (exceeding the 256 histogram cap),
+    // then resolve init and perform all 300 closes. open_connections must balance to exactly 0.
+    int totalConns = 300;
+    for (int i = 0; i < totalConns; i++) {
+      earlyRecorder.recordOpenConnection(ok);
+      earlyRecorder.recordConnectLatencies(ok, 10.0);
+      earlyRecorder.recordOpenConnectionCount(ok);
+    }
+
+    initGate.countDown();
+    manager.awaitInitialization(5000L);
+
+    for (int i = 0; i < totalConns; i++) {
+      earlyRecorder.recordClosedConnection(ok);
+      earlyRecorder.recordClosedConnectionCount(ok);
+      earlyRecorder.recordConnectionDuration(ok, 1.5);
+    }
+    manager.shutdown();
+
+    Map<String, List<TimeSeries>> byType = new HashMap<>();
+    for (CreateTimeSeriesRequest req : fakeService.requests) {
+      for (TimeSeries ts : req.getTimeSeriesList()) {
+        byType.computeIfAbsent(ts.getMetric().getType(), k -> new ArrayList<>()).add(ts);
+      }
+    }
+    assertThat(byType.get("cloudsql.googleapis.com/client/connector/open_connections")).hasSize(1);
+    assertThat(
+            byType
+                .get("cloudsql.googleapis.com/client/connector/open_connections")
+                .get(0)
+                .getPoints(0)
+                .getValue()
+                .getInt64Value())
+        .isEqualTo(0L);
+    assertThat(
+            byType
+                .get("cloudsql.googleapis.com/client/connector/open_connection_count")
+                .get(0)
+                .getPoints(0)
+                .getValue()
+                .getInt64Value())
+        .isEqualTo((long) totalConns);
+    assertThat(
+            byType
+                .get("cloudsql.googleapis.com/client/connector/closed_connection_count")
+                .get(0)
+                .getPoints(0)
+                .getValue()
+                .getInt64Value())
+        .isEqualTo((long) totalConns);
+    // Raw histogram samples buffered before resolve() are capped at MAX_PENDING_HISTOGRAM_SAMPLES.
+    assertThat(
+            byType
+                .get("cloudsql.googleapis.com/client/connector/connect_latencies")
+                .get(0)
+                .getPoints(0)
+                .getValue()
+                .getDistributionValue()
+                .getCount())
+        .isEqualTo((long) TelemetryConstants.MAX_PENDING_HISTOGRAM_SAMPLES);
+    // Post-resolve duration samples are recorded directly onto the real recorder without capping.
+    assertThat(
+            byType
+                .get("cloudsql.googleapis.com/client/connector/connection_durations")
+                .get(0)
+                .getPoints(0)
+                .getValue()
+                .getDistributionValue()
+                .getCount())
+        .isEqualTo((long) totalConns);
+  }
+
+  @Test
+  public void testExporterMultiBatchPerBatchRemainingTimeoutAndTailSkipNoBackoff() {
+    AtomicLong fakeNanoTime = new AtomicLong(1_000_000_000L);
+    ServiceTimeSeriesExporter exporter =
+        new ServiceTimeSeriesExporter(
+            "my-proj",
+            metricClient,
+            "sa@my-proj.iam.gserviceaccount.com",
+            1_000L,
+            4_000L,
+            200L,
+            800L,
+            fakeNanoTime::get);
+
+    List<LongPointData> points = new ArrayList<>();
+    for (int i = 0; i < 250; i++) {
+      points.add(
+          ImmutableLongPointData.create(
+              1_000_000_000L,
+              2_000_000_000L,
+              Attributes.of(
+                  AttributeKey.stringKey(TelemetryConstants.RESOURCE_CONTAINER),
+                  "my-proj",
+                  AttributeKey.stringKey(TelemetryConstants.RESOURCE_ID),
+                  "my-proj:inst-" + i,
+                  AttributeKey.stringKey(TelemetryConstants.STATUS),
+                  TelemetryConstants.CONNECT_SUCCESS),
+              1L));
+    }
+    MetricData twoBatchMetric =
+        ImmutableMetricData.createLongSum(
+            Resource.empty(),
+            InstrumentationScopeInfo.empty(),
+            TelemetryConstants.OPEN_CONNECTION_COUNT,
+            "",
+            TelemetryConstants.UNIT_COUNT,
+            ImmutableSumData.create(true, AggregationTemporality.CUMULATIVE, points));
+
+    // Part 1: Batch 1 consumes 14.5s of the 15s budget -> Batch 2 receives remaining ~500ms
+    // timeout.
+    fakeService.onRequest.set(
+        () -> {
+          if (fakeService.requests.size() == 1) {
+            fakeNanoTime.addAndGet(TimeUnit.MILLISECONDS.toNanos(14_500L));
+          }
+        });
+    assertThat(exporter.export(Collections.singletonList(twoBatchMetric)).isSuccess()).isTrue();
+    assertThat(fakeService.requests).hasSize(2);
+    assertThat(fakeService.observedDeadlinesRemainingMs).hasSize(2);
+    assertThat(fakeService.observedDeadlinesRemainingMs.get(0)).isGreaterThan(10_000L);
+    assertThat(fakeService.observedDeadlinesRemainingMs.get(1)).isAtMost(1_000L);
+    assertThat(exporter.getBackoffMsForTests()).isEqualTo(0L);
+
+    // Part 2: Batch 1 exceeds the 15s budget -> Batch 2 is skipped without triggering backoff.
+    fakeService.requests.clear();
+    fakeService.observedDeadlinesRemainingMs.clear();
+    fakeService.onRequest.set(() -> fakeNanoTime.addAndGet(TimeUnit.MILLISECONDS.toNanos(16_000L)));
+    assertThat(exporter.export(Collections.singletonList(twoBatchMetric)).isSuccess()).isTrue();
+    assertThat(fakeService.requests).hasSize(1);
+    assertThat(exporter.getBackoffMsForTests()).isEqualTo(0L);
   }
 
   @Test
@@ -1217,12 +1429,7 @@ public class TelemetryTest {
     // Default universe (googleapis.com) with GCE metadata reporting s3nsapis.fr must refuse export.
     TelemetryManager manager =
         new TelemetryManager(
-            new ConnectorConfig.Builder().build(),
-            gceCredFactory,
-            executor,
-            "ua",
-            "1.31.3",
-            k -> null);
+            new ConnectorConfig.Builder().build(), gceCredFactory, "ua", "1.31.3", k -> null);
     try {
       manager.awaitInitialization(5000L);
       assertThat(clientCreated.get()).isFalse();
@@ -1233,6 +1440,66 @@ public class TelemetryTest {
           .isSameInstanceAs(NullMetricRecorder.INSTANCE);
     } finally {
       manager.shutdown();
+    }
+
+    // Fail-closed: metadataFetcherOverride returning null must return null, not googleapis.com.
+    assertThat(TelemetryConstants.queryMetadataUniverseDomain(url -> null)).isNull();
+
+    // Explicit universe domain on ComputeEngineCredentials is checked even if metadata matches.
+    TelemetryManager.metadataFetcherOverride =
+        url -> {
+          if (TelemetryConstants.METADATA_ZONE_URL.equals(url)) {
+            return "projects/123/zones/us-central1-a";
+          }
+          if (TelemetryConstants.METADATA_UNIVERSE_URL.equals(url)) {
+            return "googleapis.com";
+          }
+          return null;
+        };
+    CredentialFactory explicitCrossUniverseGceCredFactory =
+        new CredentialFactory() {
+          @Override
+          public HttpRequestInitializer create() {
+            return null;
+          }
+
+          @Override
+          public GoogleCredentials getCredentials() {
+            return ComputeEngineCredentials.newBuilder().setUniverseDomain("s3nsapis.fr").build();
+          }
+        };
+    TelemetryManager explicitMismatch =
+        new TelemetryManager(
+            new ConnectorConfig.Builder().build(),
+            explicitCrossUniverseGceCredFactory,
+            "ua",
+            "1.31.3",
+            k -> null);
+    try {
+      explicitMismatch.awaitInitialization(5000L);
+      assertThat(clientCreated.get()).isFalse();
+    } finally {
+      explicitMismatch.shutdown();
+    }
+
+    // Non-ComputeEngine credentials on GCE must NOT be disabled if universe metadata probe fails.
+    TelemetryManager.metadataFetcherOverride =
+        url ->
+            TelemetryConstants.METADATA_ZONE_URL.equals(url)
+                ? "projects/123/zones/us-central1-a"
+                : null;
+    TelemetryManager keyFileOnGce =
+        new TelemetryManager(
+            new ConnectorConfig.Builder().build(),
+            new StubCredentialFactory(),
+            "ua",
+            "1.31.3",
+            k -> null);
+    try {
+      keyFileOnGce.awaitInitialization(5000L);
+      assertThat(clientCreated.get()).isTrue();
+    } finally {
+      keyFileOnGce.shutdown();
     }
   }
 }

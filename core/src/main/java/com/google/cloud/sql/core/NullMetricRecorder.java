@@ -47,4 +47,13 @@ enum NullMetricRecorder implements MetricRecorder {
 
   @Override
   public void recordOpenConnectionCount(MetricAttributes attrs) {}
+
+  @Override
+  public void addOpenConnections(MetricAttributes attrs, long delta) {}
+
+  @Override
+  public void addOpenConnectionCount(MetricAttributes attrs, long count) {}
+
+  @Override
+  public void addClosedConnectionCount(MetricAttributes attrs, long count) {}
 }

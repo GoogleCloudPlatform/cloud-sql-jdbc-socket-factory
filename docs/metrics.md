@@ -19,7 +19,10 @@ automatically disabled when:
   enabled with `cloudSqlEnableBuiltInMetrics=true` /
   `ENABLE_BUILTIN_METRICS=true`.
 - A custom non-`googleapis.com` `cloudSqlAdminRootUrl` (`ADMIN_ROOT_URL`) or
-  `sqlDataEndpoint` is paired with the default `googleapis.com` universe.
+  `cloudSqlSqlDataEndpoint` (`withSqlDataEndpoint`) is paired with the default
+  `googleapis.com` universe. In this combination, built-in metrics are always
+  disabled — even when `cloudSqlEnableBuiltInMetrics=true` — to prevent sending
+  tokens or telemetry to the public `googleapis.com` Monitoring API.
 - The credential or Compute Engine metadata universe domain does not match the
   configured connector universe domain.
 
@@ -100,3 +103,10 @@ shutdown) to the `cloudsql.googleapis.com/InstanceClient` monitored resource:
   count of closed connections.
 - `cloudsql.googleapis.com/client/connector/connection_durations` — Distribution
   of connection lifetimes (`s`).
+
+> **JDBC vs. R2DBC measurement boundary:** For JDBC, `open_connection_count` and
+> `connect_latencies` measure the connector's mTLS/socket dial before the
+> database driver performs SQL login. For R2DBC, `open_connection_count` and
+> `connect_latencies` are recorded when the underlying R2DBC driver emits a
+> connection (or errors), so latency includes database login time and database
+> login errors (such as wrong credentials) are also counted.

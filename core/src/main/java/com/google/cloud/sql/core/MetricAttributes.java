@@ -18,6 +18,7 @@ package com.google.cloud.sql.core;
 
 import com.google.cloud.sql.AuthType;
 import com.google.cloud.sql.IpType;
+import java.util.Objects;
 
 /** Immutable per-attempt metadata attached to built-in Cloud SQL metrics. */
 final class MetricAttributes {
@@ -77,5 +78,26 @@ final class MetricAttributes {
 
   String getAttemptStatus() {
     return attemptStatus;
+  }
+
+  @Override
+  public boolean equals(Object o) {
+    if (this == o) {
+      return true;
+    }
+    if (!(o instanceof MetricAttributes)) {
+      return false;
+    }
+    MetricAttributes that = (MetricAttributes) o;
+    return authType == that.authType
+        && ipType == that.ipType
+        && Objects.equals(dialStatus, that.dialStatus)
+        && Objects.equals(connectionPart, that.connectionPart)
+        && Objects.equals(attemptStatus, that.attemptStatus);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(authType, ipType, dialStatus, connectionPart, attemptStatus);
   }
 }

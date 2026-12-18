@@ -20,6 +20,8 @@ import com.google.api.Distribution;
 import com.google.api.Metric;
 import com.google.api.MetricDescriptor;
 import com.google.api.MonitoredResource;
+import com.google.api.gax.grpc.GrpcCallContext;
+import com.google.api.gax.rpc.ApiCallContext;
 import com.google.api.gax.rpc.ApiException;
 import com.google.api.gax.rpc.ErrorDetails;
 import com.google.cloud.monitoring.v3.MetricServiceClient;
@@ -44,6 +46,7 @@ import io.opentelemetry.sdk.metrics.data.MetricDataType;
 import io.opentelemetry.sdk.metrics.data.SumData;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import java.net.SocketTimeoutException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -82,6 +85,7 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
   }
 
   private final String projectId;
+  private final String safeProjectId;
   private final String projectName;
   private final MetricServiceClient client;
   private final String principal;
@@ -140,6 +144,7 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
       long transientMaxBackoffMs,
       LongSupplier nanoTimeSupplier) {
     this.projectId = projectId;
+    this.safeProjectId = TelemetryConstants.sanitizeForLog(projectId);
     this.projectName = ProjectName.of(projectId).toString();
     this.client = client;
     this.principal = principal == null ? "" : principal;
@@ -169,11 +174,15 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
             + TimeUnit.MILLISECONDS.toNanos(TelemetryConstants.EXPORT_TIMEOUT_MS);
     try {
       for (int i = 0; i < series.size(); i += TelemetryConstants.MAX_BATCH_WRITE) {
-        if (i > 0 && nanoTimeSupplier.getAsLong() - deadlineNanos >= 0L) {
-          handleExportError(
-              Status.DEADLINE_EXCEEDED
-                  .withDescription("built-in metrics export overall deadline exceeded")
-                  .asRuntimeException());
+        long remainingNanos = deadlineNanos - nanoTimeSupplier.getAsLong();
+        if (i > 0 && remainingNanos <= 0L) {
+          logger.debug(
+              "[{}] built-in metrics export overall deadline reached after {} of {} time series;"
+                  + " skipping remaining batches",
+              safeProjectId,
+              i,
+              series.size());
+          handleExportSuccess();
           return CompletableResultCode.ofSuccess();
         }
         int end = Math.min(series.size(), i + TelemetryConstants.MAX_BATCH_WRITE);
@@ -182,7 +191,15 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
                 .setName(projectName)
                 .addAllTimeSeries(series.subList(i, end))
                 .build();
-        client.createServiceTimeSeries(request);
+        long rpcTimeoutNanos =
+            Math.max(
+                1L,
+                Math.min(
+                    remainingNanos,
+                    TimeUnit.MILLISECONDS.toNanos(TelemetryConstants.EXPORT_TIMEOUT_MS)));
+        ApiCallContext callContext =
+            GrpcCallContext.createDefault().withTimeoutDuration(Duration.ofNanos(rpcTimeoutNanos));
+        client.createServiceTimeSeriesCallable().call(request, callContext);
       }
       handleExportSuccess();
     } catch (Throwable err) {
@@ -198,11 +215,11 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
   private void handleExportSuccess() {
     synchronized (stateLock) {
       if (!exportedOnce) {
-        logger.debug("[{}] built-in metrics: first export succeeded", projectId);
+        logger.debug("[{}] built-in metrics: first export succeeded", safeProjectId);
         exportedOnce = true;
       }
       if (!lastErr.isEmpty()) {
-        logger.debug("[{}] built-in metrics export recovered", projectId);
+        logger.debug("[{}] built-in metrics export recovered", safeProjectId);
         lastErr = "";
       }
       backoffMs = 0L;
@@ -227,7 +244,7 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
       logger.debug(
           "[{}] built-in metrics final flush dropped by Monitoring API (30s minimum write"
               + " interval): {}",
-          projectId,
+          safeProjectId,
           errStr);
       return;
     }
@@ -266,7 +283,6 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
       }
     }
 
-    String safeProjectId = TelemetryConstants.sanitizeForLog(projectId);
     String hint = TelemetryConstants.sanitizeForLog(remediationHint(err, chain, grpcCode));
     if (isPermanent && permanentErrorWarned.compareAndSet(false, true)) {
       warnSink.accept(
@@ -305,7 +321,6 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
 
   String remediationHint(Throwable err, List<Throwable> chain, Status.Code grpcCode) {
     String safePrincipal = TelemetryConstants.sanitizeForLog(principal);
-    String safeProjectId = TelemetryConstants.sanitizeForLog(projectId);
     String who =
         safePrincipal.isEmpty()
             ? "the identity used by the connector"

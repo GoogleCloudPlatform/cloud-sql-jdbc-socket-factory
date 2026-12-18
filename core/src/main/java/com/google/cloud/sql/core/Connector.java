@@ -146,7 +146,6 @@ class Connector {
         new TelemetryManager(
             config,
             instanceCredentialFactory,
-            executor,
             InternalConnectorRegistry.getUserAgents(),
             InternalConnectorRegistry.getConnectorVersion());
   }
@@ -213,9 +212,6 @@ class Connector {
       return UnixSocketChannel.open(socketAddress).socket();
     }
 
-    // Wait (bounded) for async telemetry init before starting the dial latency stopwatch so
-    // first-dial connect_latencies are never inflated by metadata probes or client setup.
-    telemetryManager.awaitInitialization(TelemetryConstants.INIT_WAIT_TIMEOUT_MS);
     final long dialStartNanos = System.nanoTime();
     final ConnectionConfig resolvedConfig = resolveConnectionName(config);
     CloudSqlInstanceName instanceName =
@@ -224,7 +220,7 @@ class Connector {
     if (!resolvedConfig.getIpTypes().isEmpty()
         && resolvedConfig.getIpTypes().get(0) == IpType.SQL_DATA) {
       final MetricRecorder mr =
-          telemetryManager.getRecorder(instanceName, TelemetryConstants.UNKNOWN_VALUE);
+          telemetryManager.getRecorder(instanceName, TelemetryConstants.UNKNOWN_VALUE, false);
       SqlDataConnState state =
           sqlDataConnState.computeIfAbsent(
               instanceName.getConnectionName(),
@@ -481,7 +477,7 @@ class Connector {
             : resolvedForMetrics.getIpTypes().get(0);
     IpType preMetadataIpType = firstRequested == IpType.SQL_DATA ? null : firstRequested;
     MetricRecorder mr =
-        telemetryManager.getRecorder(instanceName, TelemetryConstants.UNKNOWN_VALUE);
+        telemetryManager.getRecorder(instanceName, TelemetryConstants.UNKNOWN_VALUE, false);
 
     MonitoredCache instance;
     ConnectionMetadata metadata;
@@ -499,7 +495,8 @@ class Connector {
     mr =
         telemetryManager.getRecorder(
             resolvedInstanceName,
-            TelemetryConstants.detectDatabaseEngineType(metadata.getDatabaseVersion()));
+            TelemetryConstants.detectDatabaseEngineType(metadata.getDatabaseVersion()),
+            false);
     IpType effectiveIpType =
         metadata.getResolvedIpType() != null ? metadata.getResolvedIpType() : preMetadataIpType;
 

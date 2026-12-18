@@ -227,8 +227,9 @@ public class ConnectorConfig {
   /**
    * Returns whether built-in client metrics export is explicitly enabled or disabled, or {@code
    * null} when unset (in which case metrics default to enabled in the {@code googleapis.com}
-   * universe and disabled in non-default universes or custom non-{@code googleapis.com} admin
-   * endpoints).
+   * universe and disabled in non-default universes). Pairing a custom non-{@code googleapis.com}
+   * admin or SQL Data endpoint with the {@code googleapis.com} universe always disables built-in
+   * metrics, even when explicitly set to {@code true}.
    */
   public Boolean getEnableBuiltInMetrics() {
     return enableBuiltInMetrics;

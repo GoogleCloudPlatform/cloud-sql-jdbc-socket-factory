@@ -33,4 +33,28 @@ interface MetricRecorder {
   void recordConnectionDuration(MetricAttributes attrs, double durationSec);
 
   void recordOpenConnectionCount(MetricAttributes attrs);
+
+  default void addOpenConnections(MetricAttributes attrs, long delta) {
+    if (delta > 0L) {
+      for (long i = 0; i < delta; i++) {
+        recordOpenConnection(attrs);
+      }
+    } else if (delta < 0L) {
+      for (long i = 0; i < -delta; i++) {
+        recordClosedConnection(attrs);
+      }
+    }
+  }
+
+  default void addOpenConnectionCount(MetricAttributes attrs, long count) {
+    for (long i = 0; i < count; i++) {
+      recordOpenConnectionCount(attrs);
+    }
+  }
+
+  default void addClosedConnectionCount(MetricAttributes attrs, long count) {
+    for (long i = 0; i < count; i++) {
+      recordClosedConnectionCount(attrs);
+    }
+  }
 }
