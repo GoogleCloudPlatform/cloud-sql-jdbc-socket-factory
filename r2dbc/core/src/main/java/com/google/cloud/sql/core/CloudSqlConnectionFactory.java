@@ -113,7 +113,10 @@ public class CloudSqlConnectionFactory implements ConnectionFactory {
   private static void closeDiscarded(CloudSqlConnection conn) {
     try {
       Mono.from(conn.close()).subscribe(v -> {}, err -> {});
-    } catch (Throwable ignored) {
+    } catch (Throwable err) {
+      if (err instanceof VirtualMachineError) {
+        throw (VirtualMachineError) err;
+      }
       // Best-effort cleanup on reactive discard/cancel.
     }
   }

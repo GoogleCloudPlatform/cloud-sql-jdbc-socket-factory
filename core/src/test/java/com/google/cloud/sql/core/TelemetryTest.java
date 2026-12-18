@@ -23,13 +23,19 @@ import com.google.api.MetricDescriptor;
 import com.google.api.client.googleapis.json.GoogleJsonError;
 import com.google.api.client.googleapis.json.GoogleJsonResponseException;
 import com.google.api.client.http.HttpHeaders;
+import com.google.api.client.http.HttpRequestInitializer;
 import com.google.api.client.http.HttpResponseException;
+import com.google.api.gax.core.BackgroundResource;
 import com.google.api.gax.core.NoCredentialsProvider;
 import com.google.api.gax.grpc.GrpcStatusCode;
 import com.google.api.gax.grpc.GrpcTransportChannel;
 import com.google.api.gax.rpc.ApiExceptionFactory;
+import com.google.api.gax.rpc.ClientContext;
 import com.google.api.gax.rpc.ErrorDetails;
 import com.google.api.gax.rpc.FixedTransportChannelProvider;
+import com.google.api.gax.rpc.TransportChannel;
+import com.google.api.gax.rpc.TransportChannelProvider;
+import com.google.auth.Credentials;
 import com.google.auth.oauth2.AccessToken;
 import com.google.auth.oauth2.ComputeEngineCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
@@ -39,6 +45,7 @@ import com.google.cloud.monitoring.v3.MetricServiceSettings;
 import com.google.cloud.sql.AuthType;
 import com.google.cloud.sql.ComputePlatform;
 import com.google.cloud.sql.ConnectorConfig;
+import com.google.cloud.sql.CredentialFactory;
 import com.google.cloud.sql.IpType;
 import com.google.monitoring.v3.CreateTimeSeriesRequest;
 import com.google.monitoring.v3.MetricServiceGrpc;
@@ -55,6 +62,8 @@ import io.grpc.stub.StreamObserver;
 import io.grpc.testing.GrpcCleanupRule;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.sdk.common.InstrumentationScopeInfo;
+import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
 import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.metrics.internal.data.ImmutableLongPointData;
 import io.opentelemetry.sdk.metrics.internal.data.ImmutableMetricData;
@@ -64,11 +73,14 @@ import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -140,6 +152,7 @@ public class TelemetryTest {
   public void tearDown() {
     ServiceTimeSeriesExporter.resetWarnSinkForTests();
     ServiceTimeSeriesExporter.resetPermanentErrorWarningForTests();
+    TelemetryConstants.resetMetadataCacheForTests();
     TelemetryManager.clientFactoryOverride = null;
     TelemetryManager.metadataFetcherOverride = null;
     if (metricClient != null) {
@@ -202,6 +215,27 @@ public class TelemetryTest {
     assertThat(TelemetryConstants.isDefaultUniverseEndpoint("https://notgoogleapis.com/"))
         .isFalse();
     assertThat(TelemetryConstants.isDefaultUniverseEndpoint("http://localhost:8080/")).isFalse();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("http://sqladmin.googleapis.com/"))
+        .isFalse();
+    assertThat(
+            TelemetryConstants.isDefaultUniverseEndpoint("https://sqladmin.googleapis.com:8443/"))
+        .isFalse();
+    assertThat(
+            TelemetryConstants.isDefaultUniverseEndpoint("https://user@sqladmin.googleapis.com/"))
+        .isFalse();
+    assertThat(
+            TelemetryConstants.isDefaultUniverseEndpoint(
+                "https://evil.com\\@sqladmin.googleapis.com/"))
+        .isFalse();
+    assertThat(
+            TelemetryConstants.isDefaultUniverseEndpoint(
+                "https://sqladmin.googleapis.com/\r\nX-Injected: 1"))
+        .isFalse();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("https://sqladmin.googleapis.com/\0"))
+        .isFalse();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("https://..googleapis.com/")).isFalse();
+    assertThat(TelemetryConstants.isDefaultUniverseEndpoint("https://sqladmin.googleapis.com:443/"))
+        .isTrue();
   }
 
   @Test
@@ -708,13 +742,13 @@ public class TelemetryTest {
     MetricData sampleMetric =
         ImmutableMetricData.createLongSum(
             Resource.empty(),
-            io.opentelemetry.sdk.common.InstrumentationScopeInfo.empty(),
+            InstrumentationScopeInfo.empty(),
             TelemetryConstants.OPEN_CONNECTION_COUNT,
             "",
             TelemetryConstants.UNIT_COUNT,
             ImmutableSumData.create(
                 true,
-                io.opentelemetry.sdk.metrics.data.AggregationTemporality.CUMULATIVE,
+                AggregationTemporality.CUMULATIVE,
                 Collections.singletonList(
                     ImmutableLongPointData.create(
                         1_000_000_000L,
@@ -722,6 +756,8 @@ public class TelemetryTest {
                         Attributes.of(
                             AttributeKey.stringKey(TelemetryConstants.RESOURCE_CONTAINER),
                             "my-proj",
+                            AttributeKey.stringKey(TelemetryConstants.RESOURCE_ID),
+                            "my-proj:my-inst",
                             AttributeKey.stringKey(TelemetryConstants.STATUS),
                             TelemetryConstants.CONNECT_SUCCESS),
                         1L))));
@@ -883,5 +919,320 @@ public class TelemetryTest {
     assertThat(openGauge.get()).isEqualTo(0);
     assertThat(closedCount.get()).isEqualTo(1);
     assertThat(durations.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void testSanitizeForLogAndClientRegionValidation() {
+    assertThat(TelemetryConstants.sanitizeForLog("bad\r\n\u001B[31minjected\u001B[0m\u0007text"))
+        .isEqualTo("bad injectedtext");
+    assertThat(TelemetryConstants.parseClientRegionFromZone("../evil-a")).isEqualTo("unknown");
+    assertThat(TelemetryConstants.parseClientRegionFromZone("us_central1-a")).isEqualTo("unknown");
+    assertThat(TelemetryConstants.parseClientRegionFromZone("123-region-a")).isEqualTo("unknown");
+    assertThat(TelemetryConstants.parseClientRegionFromZone("us-central1\r\ninjected-a"))
+        .isEqualTo("unknown");
+    StringBuilder tooLong = new StringBuilder("a");
+    for (int i = 0; i < 65; i++) {
+      tooLong.append('b');
+    }
+    assertThat(TelemetryConstants.parseClientRegionFromZone(tooLong + "-a")).isEqualTo("unknown");
+  }
+
+  @Test
+  public void testExporterFiltersOverflowMissingResourceIdAndUnknownLabels() {
+    ServiceTimeSeriesExporter exporter =
+        new ServiceTimeSeriesExporter(
+            "my-proj", metricClient, "sa@my-proj.iam.gserviceaccount.com");
+    MetricData metricData =
+        ImmutableMetricData.createLongSum(
+            Resource.empty(),
+            InstrumentationScopeInfo.empty(),
+            TelemetryConstants.OPEN_CONNECTION_COUNT,
+            "",
+            TelemetryConstants.UNIT_COUNT,
+            ImmutableSumData.create(
+                true,
+                AggregationTemporality.CUMULATIVE,
+                Arrays.asList(
+                    // 1. Overflow point must be dropped.
+                    ImmutableLongPointData.create(
+                        1_000_000_000L,
+                        2_000_000_000L,
+                        Attributes.of(
+                            AttributeKey.stringKey(TelemetryConstants.RESOURCE_ID),
+                            "my-proj:my-inst",
+                            AttributeKey.booleanKey(TelemetryConstants.OTEL_METRIC_OVERFLOW_KEY),
+                            true),
+                        1L),
+                    // 2. Point missing resource_id must be dropped.
+                    ImmutableLongPointData.create(
+                        1_000_000_000L,
+                        2_000_000_000L,
+                        Attributes.of(
+                            AttributeKey.stringKey(TelemetryConstants.STATUS),
+                            TelemetryConstants.CONNECT_SUCCESS),
+                        1L),
+                    // 3. Valid point keeps allowlisted labels and strips unknown labels.
+                    ImmutableLongPointData.create(
+                        1_000_000_000L,
+                        2_000_000_000L,
+                        Attributes.of(
+                            AttributeKey.stringKey(TelemetryConstants.RESOURCE_ID),
+                            "my-proj:my-inst",
+                            AttributeKey.stringKey(TelemetryConstants.STATUS),
+                            TelemetryConstants.CONNECT_SUCCESS,
+                            AttributeKey.stringKey("rogue_label"),
+                            "evil"),
+                        1L))));
+
+    List<TimeSeries> series = exporter.toTimeSeries(Collections.singletonList(metricData));
+    assertThat(series).hasSize(1);
+    assertThat(series.get(0).getResource().getLabelsMap())
+        .containsEntry("resource_id", "my-proj:my-inst");
+    assertThat(series.get(0).getMetric().getLabelsMap()).containsEntry("status", "success");
+    assertThat(series.get(0).getMetric().getLabelsMap()).doesNotContainKey("rogue_label");
+  }
+
+  @SuppressWarnings("deprecation")
+  @Test
+  public void testMonitoringSettingsPreservesUserAgentQuotaProjectAndApiClientHeaders()
+      throws Exception {
+    TelemetryManager.clientFactoryOverride =
+        (creds, universeDomain, quotaProject, userAgent) -> metricClient;
+    TelemetryManager.metadataFetcherOverride = url -> null;
+
+    ConnectorConfig cfg =
+        new ConnectorConfig.Builder().withAdminQuotaProject("quota-proj-123").build();
+    TelemetryManager manager =
+        new TelemetryManager(
+            cfg,
+            new StubCredentialFactory(),
+            executor,
+            "cloud-sql-java-connector/1.31.3",
+            "1.31.3",
+            k -> null);
+    try {
+      MetricServiceSettings settings =
+          manager.buildMonitoringSettings(GoogleCredentials.create(new AccessToken("tok", null)));
+      TransportChannelProvider realProvider = settings.getTransportChannelProvider();
+      assertThat(realProvider.needsHeaders()).isTrue();
+      assertThat(settings.getQuotaProjectId()).isEqualTo("quota-proj-123");
+
+      // Wrap the real provider's needsHeaders() contract to capture the exact merged headers map
+      // that GAX ClientContext passes to TransportChannelProvider#withHeaders(...).
+      AtomicReference<Map<String, String>> capturedHeaders = new AtomicReference<>();
+      TransportChannelProvider capturingProvider =
+          new TransportChannelProvider() {
+            @Override
+            public boolean shouldAutoClose() {
+              return true;
+            }
+
+            @Override
+            public boolean needsExecutor() {
+              return false;
+            }
+
+            @Override
+            public TransportChannelProvider withExecutor(ScheduledExecutorService exec) {
+              return this;
+            }
+
+            @Override
+            public TransportChannelProvider withExecutor(Executor exec) {
+              return this;
+            }
+
+            @Override
+            public boolean needsHeaders() {
+              return realProvider.needsHeaders();
+            }
+
+            @Override
+            public TransportChannelProvider withHeaders(Map<String, String> headers) {
+              capturedHeaders.set(new HashMap<>(headers));
+              return this;
+            }
+
+            @Override
+            public boolean needsEndpoint() {
+              return false;
+            }
+
+            @Override
+            public TransportChannelProvider withEndpoint(String endpoint) {
+              return this;
+            }
+
+            @Override
+            public boolean acceptsPoolSize() {
+              return false;
+            }
+
+            @Override
+            public TransportChannelProvider withPoolSize(int size) {
+              return this;
+            }
+
+            @Override
+            public TransportChannel getTransportChannel() {
+              return GrpcTransportChannel.create(
+                  grpcCleanup.register(
+                      InProcessChannelBuilder.forName(InProcessServerBuilder.generateName())
+                          .directExecutor()
+                          .build()));
+            }
+
+            @Override
+            public String getTransportName() {
+              return realProvider.getTransportName();
+            }
+
+            @Override
+            public boolean needsCredentials() {
+              return false;
+            }
+
+            @Override
+            public TransportChannelProvider withCredentials(Credentials creds) {
+              return this;
+            }
+          };
+
+      ClientContext ctx =
+          ClientContext.create(
+              settings.toBuilder().setTransportChannelProvider(capturingProvider).build());
+      try {
+        Map<String, String> merged = capturedHeaders.get();
+        assertThat(merged).isNotNull();
+        assertThat(merged).containsEntry("user-agent", "cloud-sql-java-connector/1.31.3");
+        assertThat(merged).containsEntry("x-goog-user-project", "quota-proj-123");
+        assertThat(merged).containsKey("x-goog-api-client");
+        assertThat(merged.get("x-goog-api-client")).isNotEmpty();
+      } finally {
+        for (BackgroundResource resource : ctx.getBackgroundResources()) {
+          resource.close();
+        }
+        ctx.getTransportChannel().close();
+      }
+    } finally {
+      manager.shutdown();
+    }
+  }
+
+  @Test
+  public void testEarlyNonBlockingRecorderBuffersAndReplaysOnceInitCompletes() throws Exception {
+    CountDownLatch initGate = new CountDownLatch(1);
+    TelemetryManager.clientFactoryOverride =
+        (creds, universeDomain, quotaProject, userAgent) -> {
+          try {
+            initGate.await(5, TimeUnit.SECONDS);
+          } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+          }
+          return metricClient;
+        };
+    TelemetryManager.metadataFetcherOverride = url -> null;
+
+    TelemetryManager manager =
+        new TelemetryManager(
+            new ConnectorConfig.Builder().withApplicationName("r2dbc-startup").build(),
+            new StubCredentialFactory(),
+            executor,
+            "ua",
+            "1.31.3",
+            k -> null);
+    CloudSqlInstanceName instanceName = new CloudSqlInstanceName("my-proj:us-central1:my-inst");
+    MetricAttributes ok = MetricAttributes.success(AuthType.IAM, IpType.PRIVATE);
+
+    // Non-blocking getRecorder returns immediately while async init is blocked on initGate.
+    MetricRecorder earlyRecorder =
+        manager.getRecorder(instanceName, TelemetryConstants.ENGINE_POSTGRESQL, false);
+    assertThat(earlyRecorder).isNotSameInstanceAs(NullMetricRecorder.INSTANCE);
+    earlyRecorder.recordOpenConnection(ok);
+    earlyRecorder.recordConnectLatencies(ok, 15.0);
+    earlyRecorder.recordOpenConnectionCount(ok);
+    earlyRecorder.recordClosedConnection(ok);
+    earlyRecorder.recordClosedConnectionCount(ok);
+    earlyRecorder.recordConnectionDuration(ok, 2.5);
+
+    // Release initGate and shut down -> buffered metrics must replay and export all 5 metrics.
+    initGate.countDown();
+    manager.awaitInitialization(5000L);
+    manager.shutdown();
+
+    Map<String, TimeSeries> byType = new HashMap<>();
+    for (CreateTimeSeriesRequest req : fakeService.requests) {
+      for (TimeSeries ts : req.getTimeSeriesList()) {
+        byType.put(ts.getMetric().getType(), ts);
+      }
+    }
+    assertThat(byType.keySet())
+        .containsExactly(
+            "cloudsql.googleapis.com/client/connector/open_connection_count",
+            "cloudsql.googleapis.com/client/connector/connect_latencies",
+            "cloudsql.googleapis.com/client/connector/open_connections",
+            "cloudsql.googleapis.com/client/connector/closed_connection_count",
+            "cloudsql.googleapis.com/client/connector/connection_durations");
+    assertThat(
+            byType
+                .get("cloudsql.googleapis.com/client/connector/open_connections")
+                .getPoints(0)
+                .getValue()
+                .getInt64Value())
+        .isEqualTo(0L);
+  }
+
+  @Test
+  public void testGceCrossUniverseMismatchDisablesMetrics() {
+    AtomicBoolean clientCreated = new AtomicBoolean(false);
+    TelemetryManager.clientFactoryOverride =
+        (creds, universeDomain, quotaProject, userAgent) -> {
+          clientCreated.set(true);
+          return metricClient;
+        };
+    TelemetryManager.metadataFetcherOverride =
+        url -> {
+          if (TelemetryConstants.METADATA_ZONE_URL.equals(url)) {
+            return "projects/123/zones/europe-west9-a";
+          }
+          if (TelemetryConstants.METADATA_UNIVERSE_URL.equals(url)) {
+            return "s3nsapis.fr";
+          }
+          return null;
+        };
+
+    CredentialFactory gceCredFactory =
+        new CredentialFactory() {
+          @Override
+          public HttpRequestInitializer create() {
+            return null;
+          }
+
+          @Override
+          public GoogleCredentials getCredentials() {
+            return ComputeEngineCredentials.create();
+          }
+        };
+
+    // Default universe (googleapis.com) with GCE metadata reporting s3nsapis.fr must refuse export.
+    TelemetryManager manager =
+        new TelemetryManager(
+            new ConnectorConfig.Builder().build(),
+            gceCredFactory,
+            executor,
+            "ua",
+            "1.31.3",
+            k -> null);
+    try {
+      manager.awaitInitialization(5000L);
+      assertThat(clientCreated.get()).isFalse();
+      assertThat(
+              manager.getRecorder(
+                  new CloudSqlInstanceName("my-proj:us-central1:my-inst"),
+                  TelemetryConstants.ENGINE_POSTGRESQL))
+          .isSameInstanceAs(NullMetricRecorder.INSTANCE);
+    } finally {
+      manager.shutdown();
+    }
   }
 }

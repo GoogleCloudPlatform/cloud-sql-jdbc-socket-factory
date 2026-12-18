@@ -12,6 +12,7 @@ For usage information specific to your database engine and driver, see the pages
 
 * [Connecting to Cloud SQL using JDBC](docs/jdbc.md)
 * [Connecting to Cloud SQL using R2DBC](docs/r2dbc.md)
+* [Built-in Client-Side Metrics](docs/metrics.md)
 
 Post-quantum key exchange (`X25519MLKEM768`) is automatic for JDBC on runtimes
 whose default TLS 1.3 provider supports it (such as JDK 27+ and JDK 25.0.5+),

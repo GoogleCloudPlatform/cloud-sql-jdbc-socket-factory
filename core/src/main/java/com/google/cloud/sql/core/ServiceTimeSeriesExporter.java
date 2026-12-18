@@ -164,8 +164,18 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
     if (series.isEmpty()) {
       return CompletableResultCode.ofSuccess();
     }
+    long deadlineNanos =
+        nanoTimeSupplier.getAsLong()
+            + TimeUnit.MILLISECONDS.toNanos(TelemetryConstants.EXPORT_TIMEOUT_MS);
     try {
       for (int i = 0; i < series.size(); i += TelemetryConstants.MAX_BATCH_WRITE) {
+        if (i > 0 && nanoTimeSupplier.getAsLong() - deadlineNanos >= 0L) {
+          handleExportError(
+              Status.DEADLINE_EXCEEDED
+                  .withDescription("built-in metrics export overall deadline exceeded")
+                  .asRuntimeException());
+          return CompletableResultCode.ofSuccess();
+        }
         int end = Math.min(series.size(), i + TelemetryConstants.MAX_BATCH_WRITE);
         CreateTimeSeriesRequest request =
             CreateTimeSeriesRequest.newBuilder()
@@ -176,6 +186,9 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
       }
       handleExportSuccess();
     } catch (Throwable err) {
+      if (err instanceof VirtualMachineError) {
+        throw (VirtualMachineError) err;
+      }
       handleExportError(err);
     }
     // Always report success to OTel PeriodicMetricReader so it never logs stack traces.
@@ -253,21 +266,22 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
       }
     }
 
-    String hint = remediationHint(err, chain, grpcCode);
+    String safeProjectId = TelemetryConstants.sanitizeForLog(projectId);
+    String hint = TelemetryConstants.sanitizeForLog(remediationHint(err, chain, grpcCode));
     if (isPermanent && permanentErrorWarned.compareAndSet(false, true)) {
       warnSink.accept(
           String.format(
               "cloud-sql-java-connector: built-in metrics export failed for project %s: %s. %s"
                   + " Retries back off exponentially up to %ds; further failures are reported via"
                   + " debug logging only.",
-              projectId, errStr, hint, TimeUnit.MILLISECONDS.toSeconds(permanentMaxBackoffMs)));
+              safeProjectId, errStr, hint, TimeUnit.MILLISECONDS.toSeconds(permanentMaxBackoffMs)));
     }
     if (shouldDebugLog) {
       if (isPermanent) {
         logger.debug(
             "[{}] built-in metrics export failed, suspending export (backoff {}ms, max {}ms): {}."
                 + " {}",
-            projectId,
+            safeProjectId,
             appliedBackoffMs,
             maxBackoff,
             errStr,
@@ -275,7 +289,7 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
       } else {
         logger.debug(
             "[{}] built-in metrics export failed, retrying with backoff ({}ms, max {}ms): {}",
-            projectId,
+            safeProjectId,
             appliedBackoffMs,
             maxBackoff,
             errStr);
@@ -290,8 +304,12 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
   }
 
   String remediationHint(Throwable err, List<Throwable> chain, Status.Code grpcCode) {
+    String safePrincipal = TelemetryConstants.sanitizeForLog(principal);
+    String safeProjectId = TelemetryConstants.sanitizeForLog(projectId);
     String who =
-        principal.isEmpty() ? "the identity used by the connector" : "principal " + principal;
+        safePrincipal.isEmpty()
+            ? "the identity used by the connector"
+            : "principal " + safePrincipal;
     ErrorInfo errorInfo = extractErrorInfo(chain);
     String errLower = TelemetryConstants.singleLine(err).toLowerCase(Locale.ROOT);
     String hint;
@@ -307,7 +325,9 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
     } else if ((errorInfo != null && "SERVICE_DISABLED".equals(errorInfo.getReason()))
         || errLower.contains("service_disabled")
         || errLower.contains("cloud monitoring api has not been used")) {
-      String billedProject = extractServiceDisabledProject(errorInfo, projectId);
+      String billedProject =
+          TelemetryConstants.sanitizeForLog(
+              extractServiceDisabledProject(errorInfo, safeProjectId));
       hint =
           "To fix, enable the Cloud Monitoring API (monitoring.googleapis.com) on project "
               + billedProject
@@ -319,7 +339,7 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
     } else {
       hint =
           "To fix, grant roles/monitoring.metricWriter on project "
-              + projectId
+              + safeProjectId
               + " to "
               + who
               + ".";
@@ -387,11 +407,17 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
         MetricDescriptor.MetricKind kind =
             monotonic ? MetricDescriptor.MetricKind.CUMULATIVE : MetricDescriptor.MetricKind.GAUGE;
         for (LongPointData pt : sumData.getPoints()) {
-          result.add(buildLongSeries(metricType, unit, kind, monotonic, pt));
+          TimeSeries ts = buildLongSeries(metricType, unit, kind, monotonic, pt);
+          if (ts != null) {
+            result.add(ts);
+          }
         }
       } else if (type == MetricDataType.HISTOGRAM) {
         for (HistogramPointData pt : md.getHistogramData().getPoints()) {
-          result.add(buildHistogramSeries(metricType, unit, pt));
+          TimeSeries ts = buildHistogramSeries(metricType, unit, pt);
+          if (ts != null) {
+            result.add(ts);
+          }
         }
       }
     }
@@ -406,7 +432,9 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
       LongPointData pt) {
     Map<String, String> metricLabels = new HashMap<>();
     Map<String, String> resourceLabels = new HashMap<>();
-    splitAttributes(pt.getAttributes(), metricLabels, resourceLabels);
+    if (!splitAttributes(pt.getAttributes(), metricLabels, resourceLabels)) {
+      return null;
+    }
 
     TimeInterval interval =
         cumulative
@@ -434,7 +462,9 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
       String metricType, String unit, HistogramPointData pt) {
     Map<String, String> metricLabels = new HashMap<>();
     Map<String, String> resourceLabels = new HashMap<>();
-    splitAttributes(pt.getAttributes(), metricLabels, resourceLabels);
+    if (!splitAttributes(pt.getAttributes(), metricLabels, resourceLabels)) {
+      return null;
+    }
 
     long count = pt.getCount();
     double mean = count > 0 ? pt.getSum() / (double) count : 0.0;
@@ -470,18 +500,28 @@ final class ServiceTimeSeriesExporter implements MetricExporter {
         .build();
   }
 
-  private static void splitAttributes(
+  private static boolean splitAttributes(
       Attributes attributes, Map<String, String> metricLabels, Map<String, String> resourceLabels) {
+    boolean[] overflow = new boolean[] {false};
     attributes.forEach(
         (AttributeKey<?> key, Object value) -> {
           String k = key.getKey();
+          if (TelemetryConstants.OTEL_METRIC_OVERFLOW_KEY.equals(k)) {
+            overflow[0] = true;
+            return;
+          }
           String v = value == null ? "" : String.valueOf(value);
           if (TelemetryConstants.RESOURCE_LABEL_KEYS.contains(k)) {
             resourceLabels.put(k, v);
-          } else {
+          } else if (TelemetryConstants.METRIC_LABEL_KEYS.contains(k)) {
             metricLabels.put(k, v);
           }
         });
+    if (overflow[0]) {
+      return false;
+    }
+    String resourceId = resourceLabels.get(TelemetryConstants.RESOURCE_ID);
+    return resourceId != null && !resourceId.isEmpty();
   }
 
   private static TimeInterval cumulativeInterval(long startEpochNanos, long endEpochNanos) {

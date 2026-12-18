@@ -223,7 +223,12 @@ public final class InternalConnectorRegistry {
               : config;
       return connector.recordExternalConnectionOpen(effective, metadata, startTimeNanos);
     } catch (Throwable err) {
-      logger.debug("Built-in metrics failed to record R2DBC connection open: {}", err.toString());
+      if (err instanceof VirtualMachineError) {
+        throw (VirtualMachineError) err;
+      }
+      logger.debug(
+          "Built-in metrics failed to record R2DBC connection open: {}",
+          TelemetryConstants.singleLine(err));
       return () -> {};
     }
   }
@@ -246,7 +251,10 @@ public final class InternalConnectorRegistry {
               : config;
       connector.recordExternalConnectionFailure(
           effective, metadata, startTimeNanos, err, isRefresh);
-    } catch (Throwable ignored) {
+    } catch (Throwable recordErr) {
+      if (recordErr instanceof VirtualMachineError) {
+        throw (VirtualMachineError) recordErr;
+      }
       // Never mask original connection error if metrics recording fails.
     }
   }

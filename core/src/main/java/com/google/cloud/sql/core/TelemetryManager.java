@@ -19,6 +19,7 @@ package com.google.cloud.sql.core;
 import com.google.api.gax.core.FixedCredentialsProvider;
 import com.google.api.gax.grpc.InstantiatingGrpcChannelProvider;
 import com.google.api.gax.rpc.FixedHeaderProvider;
+import com.google.auth.oauth2.ComputeEngineCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.cloud.monitoring.v3.MetricServiceClient;
 import com.google.cloud.monitoring.v3.MetricServiceSettings;
@@ -33,8 +34,10 @@ import io.opentelemetry.api.metrics.LongUpDownCounter;
 import io.opentelemetry.api.metrics.Meter;
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.metrics.Aggregation;
+import io.opentelemetry.sdk.metrics.ExemplarFilter;
 import io.opentelemetry.sdk.metrics.InstrumentSelector;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.metrics.SdkMeterProviderBuilder;
 import io.opentelemetry.sdk.metrics.View;
 import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
 import io.opentelemetry.sdk.resources.Resource;
@@ -44,8 +47,11 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -57,18 +63,21 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Owns built-in metrics lifecycle for one {@link Connector}: default-on/universe gating, lazy
- * shared {@link MetricServiceClient}, per-project OTel {@link SdkMeterProvider} running on the
- * connector's shared {@link ScheduledExecutorService}, per-instance recorders, abandoned-socket
- * {@link InstrumentedSocket.Tracker}, and bounded shutdown flush.
+ * Owns built-in metrics lifecycle for one {@link Connector}: default-on/universe gating,
+ * asynchronous shared {@link MetricServiceClient} initialization on a dedicated daemon executor,
+ * per-project OTel {@link SdkMeterProvider}, per-instance immutable recorders (with bounded early
+ * buffering), abandoned-socket {@link InstrumentedSocket.Tracker}, and bounded shutdown flush.
  */
 final class TelemetryManager {
   private static final Logger logger = LoggerFactory.getLogger(TelemetryManager.class);
+  private static final AtomicInteger TELEMETRY_THREAD_COUNTER = new AtomicInteger(1);
 
   /** Test hook allowing unit tests to inject or disable Monitoring client creation. */
   @FunctionalInterface
@@ -83,7 +92,7 @@ final class TelemetryManager {
 
   private final ConnectorConfig config;
   private final CredentialFactory credentialFactory;
-  private final ScheduledExecutorService executor;
+  private final ScheduledExecutorService telemetryExecutor;
   private final String userAgent;
   private final String connectorVersion;
   private final boolean enabled;
@@ -93,10 +102,11 @@ final class TelemetryManager {
   private final InstrumentedSocket.Tracker socketTracker = new InstrumentedSocket.Tracker();
   private final ConcurrentHashMap<String, ProjectProvider> providers = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, MetricRecorder> recorders = new ConcurrentHashMap<>();
+  private final List<PendingRecorder> pendingRecorders = new ArrayList<>();
 
-  private final Object initLock = new Object();
-  private final AtomicBoolean prewarmStarted = new AtomicBoolean(false);
+  private final Object stateLock = new Object();
   private final AtomicBoolean recorderErrorLogged = new AtomicBoolean(false);
+  private final CompletableFuture<Void> initFuture;
   private volatile boolean initialized = false;
   private volatile boolean closed = false;
   private volatile MetricServiceClient monitoringClient;
@@ -109,22 +119,27 @@ final class TelemetryManager {
   TelemetryManager(
       ConnectorConfig config,
       CredentialFactory credentialFactory,
-      ScheduledExecutorService executor,
+      ScheduledExecutorService unusedSharedExecutor,
       String userAgent,
       String connectorVersion) {
-    this(config, credentialFactory, executor, userAgent, connectorVersion, System::getenv);
+    this(
+        config,
+        credentialFactory,
+        unusedSharedExecutor,
+        userAgent,
+        connectorVersion,
+        System::getenv);
   }
 
   TelemetryManager(
       ConnectorConfig config,
       CredentialFactory credentialFactory,
-      ScheduledExecutorService executor,
+      ScheduledExecutorService unusedSharedExecutor,
       String userAgent,
       String connectorVersion,
       Function<String, String> envGetter) {
     this.config = config;
     this.credentialFactory = credentialFactory;
-    this.executor = executor;
     this.userAgent = userAgent == null ? "" : userAgent;
     this.connectorVersion =
         connectorVersion == null || connectorVersion.isEmpty() ? "unknown" : connectorVersion;
@@ -137,43 +152,68 @@ final class TelemetryManager {
     this.effectiveUniverseDomain =
         (ud == null || ud.trim().isEmpty())
             ? TelemetryConstants.DEFAULT_UNIVERSE_DOMAIN
-            : ud.trim();
+            : ud.trim().toLowerCase(Locale.ROOT);
 
-    if (config.getEnableBuiltInMetrics() != null) {
+    boolean isDefaultUniverse =
+        TelemetryConstants.DEFAULT_UNIVERSE_DOMAIN.equals(effectiveUniverseDomain);
+    boolean customAdminEndpoint =
+        config.getAdminRootUrl() != null
+            && !config.getAdminRootUrl().trim().isEmpty()
+            && !TelemetryConstants.isDefaultUniverseEndpoint(config.getAdminRootUrl());
+    boolean customSqlDataEndpoint =
+        config.getSqlDataEndpoint() != null
+            && !config.getSqlDataEndpoint().trim().isEmpty()
+            && !TelemetryConstants.isDefaultUniverseEndpoint(config.getSqlDataEndpoint());
+
+    if (isDefaultUniverse && (customAdminEndpoint || customSqlDataEndpoint)) {
+      logger.debug(
+          "built-in metrics are disabled when a custom non-googleapis.com endpoint is paired with"
+              + " the default universe domain");
+      this.enabled = false;
+    } else if (config.getEnableBuiltInMetrics() != null) {
       this.enabled = config.getEnableBuiltInMetrics();
-    } else if (!TelemetryConstants.DEFAULT_UNIVERSE_DOMAIN.equals(effectiveUniverseDomain)) {
+    } else if (!isDefaultUniverse) {
       logger.debug(
           "built-in metrics are off by default in universe '{}'; set"
               + " cloudSqlEnableBuiltInMetrics=true to enable them",
-          effectiveUniverseDomain);
-      this.enabled = false;
-    } else if (config.getAdminRootUrl() != null
-        && !TelemetryConstants.isDefaultUniverseEndpoint(config.getAdminRootUrl())) {
-      logger.debug(
-          "built-in metrics are off by default for custom admin API endpoint '{}'; set"
-              + " cloudSqlEnableBuiltInMetrics=true to enable them",
-          config.getAdminRootUrl());
+          TelemetryConstants.sanitizeForLog(effectiveUniverseDomain));
       this.enabled = false;
     } else {
       this.enabled = true;
     }
+
     if (this.enabled) {
-      prewarm();
+      this.telemetryExecutor = createTelemetryExecutor();
+      this.initFuture = CompletableFuture.runAsync(this::runInitialization, this.telemetryExecutor);
+    } else {
+      this.telemetryExecutor = null;
+      this.initialized = true;
+      this.initFuture = CompletableFuture.completedFuture(null);
     }
   }
 
-  /** Starts asynchronous telemetry initialization on the shared executor if enabled. */
-  void prewarm() {
-    if (!enabled || initialized || closed || executor == null || executor.isShutdown()) {
-      return;
-    }
-    if (!prewarmStarted.compareAndSet(false, true)) {
+  private static ScheduledExecutorService createTelemetryExecutor() {
+    return Executors.newScheduledThreadPool(
+        2,
+        r -> {
+          Thread t =
+              new Thread(r, "cloud-sql-telemetry-" + TELEMETRY_THREAD_COUNTER.getAndIncrement());
+          t.setDaemon(true);
+          return t;
+        });
+  }
+
+  /** Waits up to {@code timeoutMs} for async telemetry initialization to finish, fail-open. */
+  void awaitInitialization(long timeoutMs) {
+    if (initialized || !enabled || closed) {
       return;
     }
     try {
-      executor.execute(this::ensureInitialized);
-    } catch (RuntimeException ignored) {
-      // Executor rejected task; ensureInitialized() can still run on demand.
+      initFuture.get(timeoutMs, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+    } catch (TimeoutException | ExecutionException | CancellationException ignored) {
+      // Strictly fail-open: never stall or fail a connection dial on telemetry init.
     }
   }
 
@@ -191,6 +231,20 @@ final class TelemetryManager {
         && !TelemetryConstants.UNKNOWN_VALUE.equals(databaseEngineType);
   }
 
+  private static String normalizeEngine(String databaseEngineType) {
+    return (databaseEngineType == null || databaseEngineType.isEmpty())
+        ? TelemetryConstants.UNKNOWN_VALUE
+        : databaseEngineType;
+  }
+
+  private static String instanceKey(CloudSqlInstanceName instanceName) {
+    return instanceName.getProjectId()
+        + ":"
+        + instanceName.getRegionId()
+        + ":"
+        + instanceName.getInstanceId();
+  }
+
   MetricRecorder getRecorder(CloudSqlInstanceName instanceName, String databaseEngineType) {
     return getRecorder(instanceName, databaseEngineType, true);
   }
@@ -200,16 +254,11 @@ final class TelemetryManager {
     if (!enabled || closed || instanceName == null) {
       return NullMetricRecorder.INSTANCE;
     }
-    String key =
-        instanceName.getProjectId()
-            + ":"
-            + instanceName.getRegionId()
-            + ":"
-            + instanceName.getInstanceId();
+    String key = instanceKey(instanceName);
     boolean hasKnownEngine = isKnownEngine(databaseEngineType);
     try {
       MetricRecorder existing = recorders.get(key);
-      if (existing != null) {
+      if (existing != null && !(existing instanceof PendingRecorder)) {
         if (hasKnownEngine
             && TelemetryConstants.UNKNOWN_VALUE.equals(existing.getDatabaseEngine())) {
           MetricRecorder upgraded =
@@ -236,26 +285,97 @@ final class TelemetryManager {
       }
 
       if (!initialized) {
-        if (!allowBlockingInit) {
-          prewarm();
-          return NullMetricRecorder.INSTANCE;
+        if (allowBlockingInit) {
+          awaitInitialization(TelemetryConstants.INIT_WAIT_TIMEOUT_MS);
         }
-        ensureInitialized();
-      }
-      MetricServiceClient client = this.monitoringClient;
-      if (client == null || closed) {
-        return NullMetricRecorder.INSTANCE;
+        if (!initialized) {
+          MetricRecorder pending =
+              getOrCreatePendingRecorder(key, instanceName, databaseEngineType);
+          if (pending != null) {
+            return pending;
+          }
+          // Initialization completed just before entering stateLock; fall through to real recorder.
+        }
       }
 
-      String projectId = instanceName.getProjectId();
-      ProjectProvider provider =
+      return getOrCreateRealRecorder(key, instanceName, databaseEngineType, hasKnownEngine);
+    } catch (Throwable err) {
+      if (err instanceof VirtualMachineError) {
+        throw (VirtualMachineError) err;
+      }
+      if (recorderErrorLogged.compareAndSet(false, true)) {
+        logger.debug(
+            "Built-in metrics recorder failed to initialize: {}",
+            TelemetryConstants.singleLine(err));
+      }
+      return NullMetricRecorder.INSTANCE;
+    }
+  }
+
+  private MetricRecorder getOrCreatePendingRecorder(
+      String key, CloudSqlInstanceName instanceName, String databaseEngineType) {
+    boolean hasKnownEngine = isKnownEngine(databaseEngineType);
+    synchronized (stateLock) {
+      if (closed) {
+        return NullMetricRecorder.INSTANCE;
+      }
+      if (initialized) {
+        return null;
+      }
+      MetricRecorder cur = recorders.get(key);
+      if (cur != null) {
+        if (hasKnownEngine && TelemetryConstants.UNKNOWN_VALUE.equals(cur.getDatabaseEngine())) {
+          if (cur instanceof PendingRecorder) {
+            if (pendingRecorders.size() >= TelemetryConstants.MAX_PENDING_RECORDERS) {
+              return cur;
+            }
+            PendingRecorder upgraded =
+                new PendingRecorder(key, instanceName, normalizeEngine(databaseEngineType));
+            recorders.put(key, upgraded);
+            pendingRecorders.add(upgraded);
+            return upgraded;
+          }
+          MetricRecorder upgraded = cur.withDatabaseEngine(databaseEngineType);
+          recorders.put(key, upgraded);
+          return upgraded;
+        }
+        return cur;
+      }
+      if (pendingRecorders.size() >= TelemetryConstants.MAX_PENDING_RECORDERS) {
+        return NullMetricRecorder.INSTANCE;
+      }
+      PendingRecorder pending =
+          new PendingRecorder(key, instanceName, normalizeEngine(databaseEngineType));
+      recorders.put(key, pending);
+      pendingRecorders.add(pending);
+      return pending;
+    }
+  }
+
+  private MetricRecorder getOrCreateRealRecorder(
+      String key,
+      CloudSqlInstanceName instanceName,
+      String databaseEngineType,
+      boolean hasKnownEngine) {
+    MetricServiceClient client = this.monitoringClient;
+    if (client == null || closed) {
+      return NullMetricRecorder.INSTANCE;
+    }
+
+    String projectId = instanceName.getProjectId();
+    ProjectProvider provider = providers.get(projectId);
+    if (provider == null) {
+      if (providers.size() >= TelemetryConstants.MAX_PROJECT_PROVIDERS) {
+        return NullMetricRecorder.INSTANCE;
+      }
+      provider =
           providers.computeIfAbsent(
               projectId,
               pid ->
                   new ProjectProvider(
                       pid,
                       client,
-                      executor,
+                      telemetryExecutor,
                       clientUid,
                       applicationName,
                       clientRegion,
@@ -263,140 +383,262 @@ final class TelemetryManager {
                       connectorVersion,
                       principal,
                       TelemetryConstants.DEFAULT_EXPORT_INTERVAL_MS));
-      if (closed) {
-        if (providers.remove(projectId, provider)) {
-          provider.shutdown();
-        }
-        return NullMetricRecorder.INSTANCE;
-      }
-
-      MetricRecorder created =
-          recorders.compute(
-              key,
-              (k, cur) -> {
-                if (cur == null) {
-                  return provider.createRecorder(
-                      projectId,
-                      instanceName.getRegionId(),
-                      instanceName.getInstanceId(),
-                      databaseEngineType);
-                }
-                if (hasKnownEngine
-                    && TelemetryConstants.UNKNOWN_VALUE.equals(cur.getDatabaseEngine())) {
-                  return cur.withDatabaseEngine(databaseEngineType);
-                }
-                return cur;
-              });
-      if (closed) {
-        if (created != null) {
-          recorders.remove(key, created);
-        }
-        return NullMetricRecorder.INSTANCE;
-      }
-      return created == null ? NullMetricRecorder.INSTANCE : created;
-    } catch (Throwable err) {
-      if (recorderErrorLogged.compareAndSet(false, true)) {
-        logger.debug("Built-in metrics recorder failed to initialize: {}", err.toString());
+    }
+    if (closed) {
+      if (providers.remove(projectId, provider)) {
+        provider.shutdown();
       }
       return NullMetricRecorder.INSTANCE;
     }
+
+    final ProjectProvider resolvedProvider = provider;
+    MetricRecorder created =
+        recorders.compute(
+            key,
+            (k, cur) -> {
+              if (cur == null || cur instanceof PendingRecorder) {
+                return resolvedProvider.createRecorder(
+                    projectId,
+                    instanceName.getRegionId(),
+                    instanceName.getInstanceId(),
+                    databaseEngineType);
+              }
+              if (hasKnownEngine
+                  && TelemetryConstants.UNKNOWN_VALUE.equals(cur.getDatabaseEngine())) {
+                return cur.withDatabaseEngine(databaseEngineType);
+              }
+              return cur;
+            });
+    if (closed) {
+      if (created != null) {
+        recorders.remove(key, created);
+      }
+      return NullMetricRecorder.INSTANCE;
+    }
+    return created == null ? NullMetricRecorder.INSTANCE : created;
   }
 
   void setRecorderForTests(CloudSqlInstanceName instanceName, MetricRecorder recorder) {
-    String key =
-        instanceName.getProjectId()
-            + ":"
-            + instanceName.getRegionId()
-            + ":"
-            + instanceName.getInstanceId();
-    recorders.put(key, recorder);
+    recorders.put(instanceKey(instanceName), recorder);
   }
 
-  void ensureInitialized() {
-    if (initialized || !enabled || closed) {
+  private void runInitialization() {
+    if (!enabled || closed) {
+      finishInitialization(null, null);
       return;
     }
-    synchronized (initLock) {
-      if (initialized || !enabled || closed) {
+    MetricServiceClient createdClient = null;
+    ScheduledFuture<?> createdReaper = null;
+    boolean finished = false;
+    try {
+      GoogleCredentials creds = credentialFactory.getCredentials();
+      if (creds != null && creds.createScopedRequired()) {
+        creds =
+            creds.createScoped(
+                Collections.singletonList(TelemetryConstants.MONITORING_WRITE_SCOPE));
+      }
+
+      if (closed) {
         return;
       }
-      MetricServiceClient createdClient = null;
-      ScheduledFuture<?> createdReaper = null;
-      try {
-        String uid = UUID.randomUUID().toString();
-        GoogleCredentials creds = credentialFactory.getCredentials();
-        ClientFactory factory = clientFactoryOverride;
-        if (factory != null) {
-          createdClient =
-              factory.create(
-                  creds, effectiveUniverseDomain, config.getAdminQuotaProject(), userAgent);
-        } else {
-          createdClient = createDefaultMonitoringClient(creds);
-        }
 
-        if (closed) {
-          closeQuietly(createdClient);
-          return;
-        }
+      Function<String, String> metaOverride = metadataFetcherOverride;
+      Function<String, String> metaFetcher =
+          metaOverride != null ? metaOverride : TelemetryConstants::queryMetadata;
+      String zoneText = metaFetcher.apply(TelemetryConstants.METADATA_ZONE_URL);
+      boolean onGce = zoneText != null;
 
-        if (createdClient != null) {
-          Function<String, String> metaFetcher =
-              metadataFetcherOverride != null
-                  ? metadataFetcherOverride
-                  : TelemetryConstants::queryMetadata;
-          String zoneText = metaFetcher.apply(TelemetryConstants.METADATA_ZONE_URL);
-          boolean onGce = zoneText != null;
-          this.clientUid = uid;
-          this.clientRegion = TelemetryConstants.parseClientRegionFromZone(zoneText);
-          if (config.getComputePlatform() != null) {
-            this.computePlatform = config.getComputePlatform().getValue();
-          } else {
-            this.computePlatform = TelemetryConstants.detectComputePlatform(System::getenv, onGce);
-          }
-          this.principal = TelemetryConstants.detectPrincipal(creds, metaFetcher, onGce);
+      if (!verifyUniverseMatch(creds, onGce, metaOverride)) {
+        return;
+      }
 
-          if (closed) {
-            closeQuietly(createdClient);
-            return;
-          }
+      if (closed) {
+        return;
+      }
 
-          if (!executor.isShutdown()) {
-            createdReaper =
-                executor.scheduleAtFixedRate(
-                    socketTracker::tick,
-                    InstrumentedSocket.Tracker.REAP_INTERVAL_MILLIS,
-                    InstrumentedSocket.Tracker.REAP_INTERVAL_MILLIS,
-                    TimeUnit.MILLISECONDS);
-          }
+      this.clientUid = UUID.randomUUID().toString();
+      this.clientRegion = TelemetryConstants.parseClientRegionFromZone(zoneText);
+      if (config.getComputePlatform() != null) {
+        this.computePlatform = config.getComputePlatform().getValue();
+      } else {
+        this.computePlatform = TelemetryConstants.detectComputePlatform(System::getenv, onGce);
+      }
+      this.principal = TelemetryConstants.detectPrincipal(creds, metaFetcher, onGce);
 
-          if (closed) {
-            if (createdReaper != null) {
-              createdReaper.cancel(false);
-            }
-            closeQuietly(createdClient);
-            return;
-          }
+      ClientFactory factory = clientFactoryOverride;
+      if (factory != null) {
+        createdClient =
+            factory.create(
+                creds, effectiveUniverseDomain, config.getAdminQuotaProject(), userAgent);
+      } else {
+        createdClient = createDefaultMonitoringClient(creds);
+      }
 
-          this.reaperFuture = createdReaper;
-          this.monitoringClient = createdClient;
-          createdReaper = null;
-          createdClient = null;
-        }
-      } catch (Throwable err) {
-        logger.debug("Built-in metrics exporter failed to initialize: {}", err.toString());
-        if (createdReaper != null) {
-          createdReaper.cancel(false);
-        }
+      if (closed || createdClient == null) {
         closeQuietly(createdClient);
-        this.monitoringClient = null;
-      } finally {
-        this.initialized = true;
+        createdClient = null;
+        return;
+      }
+
+      if (telemetryExecutor != null && !telemetryExecutor.isShutdown()) {
+        createdReaper =
+            telemetryExecutor.scheduleAtFixedRate(
+                socketTracker::tick,
+                InstrumentedSocket.Tracker.REAP_INTERVAL_MILLIS,
+                InstrumentedSocket.Tracker.REAP_INTERVAL_MILLIS,
+                TimeUnit.MILLISECONDS);
+      }
+
+      final MetricServiceClient clientToPublish = createdClient;
+      final ScheduledFuture<?> reaperToPublish = createdReaper;
+      createdClient = null;
+      createdReaper = null;
+      finished = true;
+      finishInitialization(clientToPublish, reaperToPublish);
+    } catch (Throwable err) {
+      if (err instanceof VirtualMachineError) {
+        throw (VirtualMachineError) err;
+      }
+      logger.debug(
+          "Built-in metrics exporter failed to initialize: {}", TelemetryConstants.singleLine(err));
+      if (createdReaper != null) {
+        createdReaper.cancel(false);
+      }
+      closeQuietly(createdClient);
+    } finally {
+      if (!finished) {
+        finishInitialization(null, null);
       }
     }
   }
 
-  private MetricServiceClient createDefaultMonitoringClient(GoogleCredentials creds)
-      throws IOException {
+  private boolean verifyUniverseMatch(
+      GoogleCredentials creds, boolean onGce, Function<String, String> metaOverride) {
+    if (creds == null) {
+      return false;
+    }
+    if (onGce || creds instanceof ComputeEngineCredentials) {
+      String gceUniverse = TelemetryConstants.queryMetadataUniverseDomain(metaOverride);
+      if (gceUniverse == null || !effectiveUniverseDomain.equals(gceUniverse)) {
+        logger.debug(
+            "Built-in metrics disabled: GCE metadata universe '{}' does not match configured"
+                + " universe '{}'",
+            TelemetryConstants.sanitizeForLog(String.valueOf(gceUniverse)),
+            TelemetryConstants.sanitizeForLog(effectiveUniverseDomain));
+        return false;
+      }
+    }
+    if (!(creds instanceof ComputeEngineCredentials)) {
+      try {
+        String credUniverse = creds.getUniverseDomain();
+        if (credUniverse != null && !credUniverse.trim().isEmpty()) {
+          String normalizedCredUniverse = credUniverse.trim().toLowerCase(Locale.ROOT);
+          if (!effectiveUniverseDomain.equals(normalizedCredUniverse)) {
+            logger.debug(
+                "Built-in metrics disabled: credential universe '{}' does not match configured"
+                    + " universe '{}'",
+                TelemetryConstants.sanitizeForLog(normalizedCredUniverse),
+                TelemetryConstants.sanitizeForLog(effectiveUniverseDomain));
+            return false;
+          }
+        }
+      } catch (IOException err) {
+        logger.debug(
+            "Built-in metrics disabled: failed to verify credential universe domain: {}",
+            TelemetryConstants.singleLine(err));
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private void finishInitialization(
+      MetricServiceClient clientToPublish, ScheduledFuture<?> reaperToPublish) {
+    List<PendingRecorder> toResolve;
+    boolean discardPublished = false;
+    synchronized (stateLock) {
+      if (closed) {
+        discardPublished = true;
+      } else {
+        this.monitoringClient = clientToPublish;
+        this.reaperFuture = reaperToPublish;
+      }
+      this.initialized = true;
+      toResolve = new ArrayList<>(pendingRecorders);
+      pendingRecorders.clear();
+    }
+    if (discardPublished) {
+      if (reaperToPublish != null) {
+        reaperToPublish.cancel(false);
+      }
+      closeQuietly(clientToPublish);
+      for (PendingRecorder pr : toResolve) {
+        recorders.remove(pr.key, pr);
+        pr.resolve(NullMetricRecorder.INSTANCE);
+      }
+      return;
+    }
+    for (PendingRecorder pr : toResolve) {
+      try {
+        if (this.monitoringClient == null || closed) {
+          recorders.remove(pr.key, pr);
+          pr.resolve(NullMetricRecorder.INSTANCE);
+          continue;
+        }
+        MetricRecorder real = createRealRecorderForPending(pr);
+        recorders.replace(pr.key, pr, real);
+        pr.resolve(real);
+      } catch (Throwable err) {
+        if (err instanceof VirtualMachineError) {
+          throw (VirtualMachineError) err;
+        }
+        recorders.remove(pr.key, pr);
+        pr.resolve(NullMetricRecorder.INSTANCE);
+      }
+    }
+  }
+
+  private MetricRecorder createRealRecorderForPending(PendingRecorder pr) {
+    MetricServiceClient client = this.monitoringClient;
+    if (client == null || closed) {
+      return NullMetricRecorder.INSTANCE;
+    }
+    String projectId = pr.instanceName.getProjectId();
+    ProjectProvider provider = providers.get(projectId);
+    if (provider == null) {
+      if (providers.size() >= TelemetryConstants.MAX_PROJECT_PROVIDERS) {
+        return NullMetricRecorder.INSTANCE;
+      }
+      provider =
+          providers.computeIfAbsent(
+              projectId,
+              pid ->
+                  new ProjectProvider(
+                      pid,
+                      client,
+                      telemetryExecutor,
+                      clientUid,
+                      applicationName,
+                      clientRegion,
+                      computePlatform,
+                      connectorVersion,
+                      principal,
+                      TelemetryConstants.DEFAULT_EXPORT_INTERVAL_MS));
+    }
+    if (closed) {
+      if (providers.remove(projectId, provider)) {
+        provider.shutdown();
+      }
+      return NullMetricRecorder.INSTANCE;
+    }
+    return provider.createRecorder(
+        projectId,
+        pr.instanceName.getRegionId(),
+        pr.instanceName.getInstanceId(),
+        pr.databaseEngine);
+  }
+
+  MetricServiceSettings buildMonitoringSettings(GoogleCredentials creds) throws IOException {
     MetricServiceSettings.Builder settings =
         MetricServiceSettings.newBuilder()
             .setCredentialsProvider(FixedCredentialsProvider.create(creds))
@@ -404,18 +646,23 @@ final class TelemetryManager {
     if (config.getAdminQuotaProject() != null && !config.getAdminQuotaProject().isEmpty()) {
       settings.setQuotaProjectId(config.getAdminQuotaProject());
     }
+    if (!userAgent.isEmpty()) {
+      settings.setHeaderProvider(
+          FixedHeaderProvider.create(Collections.singletonMap("user-agent", userAgent)));
+    }
     settings
         .createServiceTimeSeriesSettings()
         .setSimpleTimeoutNoRetriesDuration(Duration.ofMillis(TelemetryConstants.EXPORT_TIMEOUT_MS));
     InstantiatingGrpcChannelProvider.Builder transport =
         MetricServiceSettings.defaultGrpcTransportProviderBuilder()
             .setMaxInboundMetadataSize(TelemetryConstants.MAX_INBOUND_METADATA_SIZE);
-    if (!userAgent.isEmpty()) {
-      transport.setHeaderProvider(
-          FixedHeaderProvider.create(Collections.singletonMap("user-agent", userAgent)));
-    }
     settings.setTransportChannelProvider(transport.build());
-    return MetricServiceClient.create(settings.build());
+    return settings.build();
+  }
+
+  private MetricServiceClient createDefaultMonitoringClient(GoogleCredentials creds)
+      throws IOException {
+    return MetricServiceClient.create(buildMonitoringSettings(creds));
   }
 
   private static void closeQuietly(MetricServiceClient client) {
@@ -423,17 +670,34 @@ final class TelemetryManager {
       try {
         client.close();
       } catch (Exception err) {
-        logger.debug("Monitoring client failed to close cleanly: {}", err.toString());
+        logger.debug(
+            "Monitoring client failed to close cleanly: {}", TelemetryConstants.singleLine(err));
       }
     }
   }
 
   void shutdown() {
+    final long shutdownDeadlineNanos =
+        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TelemetryConstants.SHUTDOWN_TIMEOUT_MS);
+
+    // If async initialization is nearly complete and buffered early metrics exist, wait briefly
+    // so they can replay onto real providers before final flush.
+    if (enabled && !initFuture.isDone()) {
+      boolean hasPending;
+      synchronized (stateLock) {
+        hasPending = !pendingRecorders.isEmpty();
+      }
+      if (hasPending) {
+        awaitInitialization(Math.min(500L, TelemetryConstants.SHUTDOWN_TIMEOUT_MS));
+      }
+    }
+
     MetricServiceClient client;
     ScheduledFuture<?> reaper;
     List<ProjectProvider> active;
-    closed = true;
-    synchronized (initLock) {
+    List<PendingRecorder> remainingPending;
+    synchronized (stateLock) {
+      closed = true;
       reaper = this.reaperFuture;
       this.reaperFuture = null;
       client = this.monitoringClient;
@@ -441,6 +705,11 @@ final class TelemetryManager {
       active = new ArrayList<>(providers.values());
       providers.clear();
       recorders.clear();
+      remainingPending = new ArrayList<>(pendingRecorders);
+      pendingRecorders.clear();
+    }
+    for (PendingRecorder pr : remainingPending) {
+      pr.resolve(NullMetricRecorder.INSTANCE);
     }
     if (reaper != null) {
       reaper.cancel(false);
@@ -448,6 +717,8 @@ final class TelemetryManager {
     socketTracker.tick();
 
     if (!active.isEmpty()) {
+      long remainingMs =
+          Math.max(1L, TimeUnit.NANOSECONDS.toMillis(shutdownDeadlineNanos - System.nanoTime()));
       int poolSize = Math.min(active.size(), 8);
       ExecutorService shutdownPool =
           Executors.newFixedThreadPool(
@@ -464,16 +735,21 @@ final class TelemetryManager {
               () -> {
                 try {
                   CompletableResultCode result = p.shutdown();
-                  result.join(TelemetryConstants.SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                  result.join(remainingMs, TimeUnit.MILLISECONDS);
                 } catch (Throwable err) {
-                  logger.debug("Built-in metrics provider shutdown failed: {}", err.toString());
+                  if (err instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) err;
+                  }
+                  logger.debug(
+                      "Built-in metrics provider shutdown failed: {}",
+                      TelemetryConstants.singleLine(err));
                 } finally {
                   latch.countDown();
                 }
               });
         }
         try {
-          latch.await(TelemetryConstants.SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+          latch.await(remainingMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ie) {
           Thread.currentThread().interrupt();
         }
@@ -483,6 +759,19 @@ final class TelemetryManager {
     }
 
     closeQuietly(client);
+
+    if (telemetryExecutor != null) {
+      telemetryExecutor.shutdown();
+      long remainingMs = TimeUnit.NANOSECONDS.toMillis(shutdownDeadlineNanos - System.nanoTime());
+      if (remainingMs > 0L) {
+        try {
+          telemetryExecutor.awaitTermination(Math.min(500L, remainingMs), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      telemetryExecutor.shutdownNow();
+    }
   }
 
   /** Owns one OTel SdkMeterProvider per GCP project, scheduled on the shared executor. */
@@ -566,7 +855,7 @@ final class TelemetryManager {
                   AttributeKey.stringKey(TelemetryConstants.RESOURCE_TYPE_KEY),
                   TelemetryConstants.MONITORED_RESOURCE));
 
-      this.meterProvider =
+      SdkMeterProviderBuilder meterProviderBuilder =
           SdkMeterProvider.builder()
               .setResource(resource)
               .registerMetricReader(reader)
@@ -585,8 +874,9 @@ final class TelemetryManager {
                   View.builder()
                       .setAggregation(
                           explicitBucketHistogram(TelemetryConstants.CONNECTION_DURATION_BUCKETS_S))
-                      .build())
-              .build();
+                      .build());
+      disableExemplars(meterProviderBuilder);
+      this.meterProvider = meterProviderBuilder.build();
 
       Meter meter =
           meterProvider
@@ -618,6 +908,14 @@ final class TelemetryManager {
               .histogramBuilder(TelemetryConstants.CONNECTION_DURATIONS)
               .setUnit(TelemetryConstants.UNIT_SECONDS)
               .build();
+    }
+
+    private static void disableExemplars(SdkMeterProviderBuilder builder) {
+      try {
+        builder.setExemplarFilter(ExemplarFilter.alwaysOff());
+      } catch (LinkageError ignored) {
+        // ExemplarFilter was added in OpenTelemetry SDK 1.27+.
+      }
     }
 
     @SuppressWarnings("deprecation")
@@ -694,8 +992,12 @@ final class TelemetryManager {
         try {
           fn.run();
         } catch (Throwable err) {
+          if (err instanceof VirtualMachineError) {
+            throw (VirtualMachineError) err;
+          }
           if (errorLogged.compareAndSet(false, true)) {
-            logger.debug("Built-in metrics error in {}: {}", op, err.toString());
+            logger.debug(
+                "Built-in metrics error in {}: {}", op, TelemetryConstants.singleLine(err));
           }
         }
       }
@@ -754,9 +1056,110 @@ final class TelemetryManager {
   }
 
   /**
+   * Bounded non-blocking buffer used for connections opened before async telemetry initialization
+   * finishes (for example startup-pooled R2DBC connections), replaying buffered events onto the
+   * real {@link ProjectProvider.InstanceRecorder} once ready.
+   */
+  private static final class PendingRecorder implements MetricRecorder {
+    final String key;
+    final CloudSqlInstanceName instanceName;
+    final String databaseEngine;
+    private final Object lock = new Object();
+    private final List<Consumer<MetricRecorder>> buffered = new ArrayList<>();
+    private boolean resolved = false;
+    private volatile MetricRecorder delegate = null;
+
+    PendingRecorder(String key, CloudSqlInstanceName instanceName, String databaseEngine) {
+      this.key = key;
+      this.instanceName = instanceName;
+      this.databaseEngine = databaseEngine;
+    }
+
+    void resolve(MetricRecorder target) {
+      List<Consumer<MetricRecorder>> toReplay;
+      synchronized (lock) {
+        if (resolved) {
+          return;
+        }
+        resolved = true;
+        delegate = target;
+        toReplay = new ArrayList<>(buffered);
+        buffered.clear();
+      }
+      if (target != NullMetricRecorder.INSTANCE) {
+        for (Consumer<MetricRecorder> event : toReplay) {
+          event.accept(target);
+        }
+      }
+    }
+
+    private void record(Consumer<MetricRecorder> fn) {
+      MetricRecorder current = delegate;
+      if (current != null) {
+        fn.accept(current);
+        return;
+      }
+      synchronized (lock) {
+        current = delegate;
+        if (current == null) {
+          if (!resolved && buffered.size() < TelemetryConstants.MAX_PENDING_EVENTS_PER_RECORDER) {
+            buffered.add(fn);
+          }
+          return;
+        }
+      }
+      fn.accept(current);
+    }
+
+    @Override
+    public MetricRecorder withDatabaseEngine(String databaseEngineType) {
+      MetricRecorder current = delegate;
+      if (current != null) {
+        return current.withDatabaseEngine(databaseEngineType);
+      }
+      return this;
+    }
+
+    @Override
+    public String getDatabaseEngine() {
+      return databaseEngine;
+    }
+
+    @Override
+    public void recordOpenConnection(MetricAttributes attrs) {
+      record(r -> r.recordOpenConnection(attrs));
+    }
+
+    @Override
+    public void recordClosedConnection(MetricAttributes attrs) {
+      record(r -> r.recordClosedConnection(attrs));
+    }
+
+    @Override
+    public void recordClosedConnectionCount(MetricAttributes attrs) {
+      record(r -> r.recordClosedConnectionCount(attrs));
+    }
+
+    @Override
+    public void recordConnectLatencies(MetricAttributes attrs, double latencyMs) {
+      record(r -> r.recordConnectLatencies(attrs, latencyMs));
+    }
+
+    @Override
+    public void recordConnectionDuration(MetricAttributes attrs, double durationSec) {
+      record(r -> r.recordConnectionDuration(attrs, durationSec));
+    }
+
+    @Override
+    public void recordOpenConnectionCount(MetricAttributes attrs) {
+      record(r -> r.recordOpenConnectionCount(attrs));
+    }
+  }
+
+  /**
    * Delegating {@link ScheduledExecutorService} wrapper passed to OTel {@link PeriodicMetricReader}
-   * so closing one connector never terminates the shared {@link InternalConnectorRegistry}
-   * executor.
+   * so closing one {@link ProjectProvider} never terminates {@link #telemetryExecutor} while other
+   * providers are still flushing.
    */
   static final class NonTerminatingScheduledExecutorService implements ScheduledExecutorService {
     private final ScheduledExecutorService delegate;

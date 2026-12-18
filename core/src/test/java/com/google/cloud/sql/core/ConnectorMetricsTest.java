@@ -227,7 +227,34 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
             "ua",
             "1.31.3",
             k -> null);
-    assertThat(customEndpointExplicitOn.isEnabled()).isTrue();
+    assertThat(customEndpointExplicitOn.isEnabled()).isFalse();
+
+    TelemetryManager customSqlDataOff =
+        new TelemetryManager(
+            new ConnectorConfig.Builder()
+                .withSqlDataEndpoint("https://custom-sqldata.example.com/")
+                .withEnableBuiltInMetrics(true)
+                .build(),
+            new StubCredentialFactory(),
+            defaultExecutor,
+            "ua",
+            "1.31.3",
+            k -> null);
+    assertThat(customSqlDataOff.isEnabled()).isFalse();
+
+    TelemetryManager tpcCustomEndpointExplicitOn =
+        new TelemetryManager(
+            new ConnectorConfig.Builder()
+                .withUniverseDomain("S3NSAPIS.FR")
+                .withSqlDataEndpoint("https://sql.s3nsapis.fr/")
+                .withEnableBuiltInMetrics(true)
+                .build(),
+            new StubCredentialFactory(),
+            defaultExecutor,
+            "ua",
+            "1.31.3",
+            k -> null);
+    assertThat(tpcCustomEndpointExplicitOn.isEnabled()).isTrue();
 
     TelemetryManager googleapisEndpointOn =
         new TelemetryManager(
@@ -247,6 +274,8 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
     tpcExplicitOn.shutdown();
     customEndpointOff.shutdown();
     customEndpointExplicitOn.shutdown();
+    customSqlDataOff.shutdown();
+    tpcCustomEndpointExplicitOn.shutdown();
     googleapisEndpointOn.shutdown();
   }
 
@@ -357,7 +386,7 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
         newDirectConnector(
             cc, InternalConnectorRegistry.DEFAULT_SERVER_PROXY_PORT, fakeNotAuthorizedException());
     try {
-      assertThrows(RuntimeException.class, () -> connector.connect(config, TEST_MAX_REFRESH_MS));
+      assertThrows(TerminalException.class, () -> connector.connect(config, TEST_MAX_REFRESH_MS));
     } finally {
       connector.close();
     }
@@ -389,7 +418,6 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
 
     ConnectorConfig cc =
         new ConnectorConfig.Builder()
-            .withSqlDataEndpoint("unused")
             .withResourceExhaustedCooldownPeriod(Duration.ofSeconds(30))
             .build();
     SqlDataClient sqlDataClient =
@@ -550,7 +578,7 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
         grpcCleanup.register(
             InProcessChannelBuilder.forName(sqlDataServerName).directExecutor().build());
 
-    ConnectorConfig cc = new ConnectorConfig.Builder().withSqlDataEndpoint("unused").build();
+    ConnectorConfig cc = new ConnectorConfig.Builder().build();
     SqlDataClient sqlDataClient =
         new SqlDataClient(cc, new StubCredentialFactory(), "test-ua", sqlDataChannel);
     ConnectionInfoRepositoryFactory repoFactory =

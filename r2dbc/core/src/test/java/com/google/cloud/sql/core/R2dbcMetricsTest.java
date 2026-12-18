@@ -34,17 +34,21 @@ import io.r2dbc.spi.Statement;
 import io.r2dbc.spi.TransactionDefinition;
 import io.r2dbc.spi.ValidationDepth;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 import org.reactivestreams.Publisher;
+import reactor.core.Disposable;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 
 @RunWith(JUnit4.class)
 public class R2dbcMetricsTest extends CloudSqlCoreTestingBase {
@@ -189,12 +193,13 @@ public class R2dbcMetricsTest extends CloudSqlCoreTestingBase {
         .setRecorderForTests(new CloudSqlInstanceName(TEST_INSTANCE), recorder);
 
     ConnectionFactoryProvider failingProvider =
-        stubProvider(Mono.error(new IOException("tcp connection refused")));
+        stubProvider(
+            Mono.error(new UncheckedIOException(new IOException("tcp connection refused"))));
     CloudSqlConnectionFactory factory =
         new CloudSqlConnectionFactory(
             config, () -> failingProvider, ConnectionFactoryOptions.builder(), () -> registry);
 
-    assertThrows(RuntimeException.class, () -> Mono.from(factory.create()).block());
+    assertThrows(UncheckedIOException.class, () -> Mono.from(factory.create()).block());
 
     assertThat(recorder.openGauge.get()).isEqualTo(0);
     assertThat(recorder.openCounts).hasSize(1);
@@ -242,14 +247,14 @@ public class R2dbcMetricsTest extends CloudSqlCoreTestingBase {
     assertThat(recorder.closedCounts).hasSize(1);
 
     // 2. Reactive cancellation before emission does not leak open_connections even if sink emits.
-    reactor.core.publisher.Sinks.One<Connection> pendingSink = reactor.core.publisher.Sinks.one();
+    Sinks.One<Connection> pendingSink = Sinks.one();
     CloudSqlConnectionFactory cancelFactory =
         new CloudSqlConnectionFactory(
             config,
             () -> stubProvider(pendingSink.asMono()),
             ConnectionFactoryOptions.builder(),
             () -> registry);
-    reactor.core.Disposable sub = Mono.from(cancelFactory.create()).subscribe();
+    Disposable sub = Mono.from(cancelFactory.create()).subscribe();
     sub.dispose();
     pendingSink.tryEmitValue(new StubR2dbcConnection());
     assertThat(recorder.openGauge.get()).isEqualTo(0);
@@ -264,15 +269,14 @@ public class R2dbcMetricsTest extends CloudSqlCoreTestingBase {
             return Mono.empty();
           }
         };
-    java.util.concurrent.atomic.AtomicReference<reactor.core.Disposable> subRef =
-        new java.util.concurrent.atomic.AtomicReference<>();
+    AtomicReference<Disposable> subRef = new AtomicReference<>();
     RecordingMetricRecorder racingRecorder =
         new RecordingMetricRecorder() {
           @Override
           public void recordOpenConnection(MetricAttributes attrs) {
             super.recordOpenConnection(attrs);
             // Simulate downstream timeout/cancel firing concurrently while open is being recorded.
-            reactor.core.Disposable active = subRef.get();
+            Disposable active = subRef.get();
             if (active != null) {
               active.dispose();
             }
@@ -282,7 +286,7 @@ public class R2dbcMetricsTest extends CloudSqlCoreTestingBase {
         .getConnector(config)
         .getTelemetryManager()
         .setRecorderForTests(new CloudSqlInstanceName(TEST_INSTANCE), racingRecorder);
-    reactor.core.publisher.Sinks.One<Connection> racingSink = reactor.core.publisher.Sinks.one();
+    Sinks.One<Connection> racingSink = Sinks.one();
     CloudSqlConnectionFactory racingFactory =
         new CloudSqlConnectionFactory(
             config,
@@ -335,7 +339,7 @@ public class R2dbcMetricsTest extends CloudSqlCoreTestingBase {
             new StubConnectionInfoRepositoryFactory(fakeBadGatewayException()),
             stubCredentialFactoryProvider,
             InternalConnectorRegistry.DEFAULT_SERVER_PROXY_PORT,
-            5000L,
+            500L,
             defaultExecutor);
     try {
       ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
@@ -359,7 +363,9 @@ public class R2dbcMetricsTest extends CloudSqlCoreTestingBase {
               ConnectionFactoryOptions.builder(),
               () -> failingRegistry);
 
-      assertThrows(RuntimeException.class, () -> Mono.from(factory.create()).block());
+      RuntimeException thrown =
+          assertThrows(RuntimeException.class, () -> Mono.from(factory.create()).block());
+      assertThat(thrown).hasMessageThat().contains("Unable to get valid instance data within");
 
       assertThat(recorder.openGauge.get()).isEqualTo(0);
       assertThat(recorder.openCounts).hasSize(1);

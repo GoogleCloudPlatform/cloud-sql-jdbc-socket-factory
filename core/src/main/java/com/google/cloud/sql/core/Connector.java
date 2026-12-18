@@ -16,6 +16,7 @@
 
 package com.google.cloud.sql.core;
 
+import com.google.cloud.sql.AuthType;
 import com.google.cloud.sql.ConnectorConfig;
 import com.google.cloud.sql.CredentialFactory;
 import com.google.cloud.sql.IpType;
@@ -212,9 +213,9 @@ class Connector {
       return UnixSocketChannel.open(socketAddress).socket();
     }
 
-    // Ensure telemetry initialization finishes before starting the dial latency stopwatch so
+    // Wait (bounded) for async telemetry init before starting the dial latency stopwatch so
     // first-dial connect_latencies are never inflated by metadata probes or client setup.
-    telemetryManager.ensureInitialized();
+    telemetryManager.awaitInitialization(TelemetryConstants.INIT_WAIT_TIMEOUT_MS);
     final long dialStartNanos = System.nanoTime();
     final ConnectionConfig resolvedConfig = resolveConnectionName(config);
     CloudSqlInstanceName instanceName =
@@ -504,8 +505,7 @@ class Connector {
 
     try {
       SSLSocket socket = dialDirectSocket(resolvedConfig, metadata, 0);
-      if (resolvedConfig.getAuthType() == com.google.cloud.sql.AuthType.IAM
-          && metadata.isPostgres()) {
+      if (resolvedConfig.getAuthType() == AuthType.IAM && metadata.isPostgres()) {
         socket = new PostgresSocket(socket, instance::recordIamPrincipal);
       }
 
@@ -791,7 +791,7 @@ class Connector {
             authoritativeDnsNames, Instant.now().plusMillis(SQL_DATA_DOMAIN_CACHE_TTL_MS)));
   }
 
-  private CloudSqlInstanceName resolveInstanceNameForMetrics(
+  private CloudSqlInstanceName resolveInstanceNameForMetricsNonBlocking(
       ConnectionConfig config, ConnectionMetadata metadata) {
     if (metadata != null && metadata.getInstanceName() != null) {
       return metadata.getInstanceName();
@@ -799,21 +799,25 @@ class Connector {
     if (!Strings.isNullOrEmpty(config.getCloudSqlInstance())) {
       return new CloudSqlInstanceName(config.getCloudSqlInstance());
     }
-    ConnectionConfig resolvedConfig = resolveConnectionName(config);
-    return new CloudSqlInstanceName(resolvedConfig.getCloudSqlInstance());
+    return null;
   }
 
   Runnable recordExternalConnectionOpen(
       ConnectionConfig config, ConnectionMetadata metadata, long startTimeNanos) {
     try {
       long openTimeNanos = System.nanoTime();
-      CloudSqlInstanceName instanceName = resolveInstanceNameForMetrics(config, metadata);
+      CloudSqlInstanceName instanceName =
+          resolveInstanceNameForMetricsNonBlocking(config, metadata);
+      if (instanceName == null) {
+        return () -> {};
+      }
       String engine =
           metadata != null
               ? TelemetryConstants.detectDatabaseEngineType(metadata.getDatabaseVersion())
               : TelemetryConstants.UNKNOWN_VALUE;
-      // Never block Netty event-loop threads on first-time HTTP/gRPC telemetry init; prewarm()
-      // runs asynchronously on the connector executor.
+      // Never block Netty event-loop threads on first-time HTTP/gRPC telemetry init; if init is
+      // still in flight, TelemetryManager returns a bounded PendingRecorder that replays once
+      // async initialization completes.
       MetricRecorder mr = telemetryManager.getRecorder(instanceName, engine, false);
       IpType effectiveIpType =
           (metadata != null && metadata.getResolvedIpType() != null)
@@ -835,13 +839,21 @@ class Connector {
           mr.recordClosedConnectionCount(okAttrs);
           mr.recordConnectionDuration(okAttrs, durationSec);
         } catch (Throwable err) {
+          if (err instanceof VirtualMachineError) {
+            throw (VirtualMachineError) err;
+          }
           logger.debug(
-              "Built-in metrics failed to record external connection close: {}", err.toString());
+              "Built-in metrics failed to record external connection close: {}",
+              TelemetryConstants.singleLine(err));
         }
       };
     } catch (Throwable err) {
+      if (err instanceof VirtualMachineError) {
+        throw (VirtualMachineError) err;
+      }
       logger.debug(
-          "Built-in metrics failed to record external connection open: {}", err.toString());
+          "Built-in metrics failed to record external connection open: {}",
+          TelemetryConstants.singleLine(err));
       return () -> {};
     }
   }
@@ -853,7 +865,11 @@ class Connector {
       Throwable err,
       boolean isRefresh) {
     try {
-      CloudSqlInstanceName instanceName = resolveInstanceNameForMetrics(config, metadata);
+      CloudSqlInstanceName instanceName =
+          resolveInstanceNameForMetricsNonBlocking(config, metadata);
+      if (instanceName == null) {
+        return;
+      }
       String engine =
           metadata != null
               ? TelemetryConstants.detectDatabaseEngineType(metadata.getDatabaseVersion())
@@ -864,7 +880,10 @@ class Connector {
               ? metadata.getResolvedIpType()
               : (config.getIpTypes().isEmpty() ? IpType.PUBLIC : config.getIpTypes().get(0));
       recordDialFailure(mr, config, effectiveIpType, startTimeNanos, err, isRefresh);
-    } catch (Throwable ignored) {
+    } catch (Throwable recordErr) {
+      if (recordErr instanceof VirtualMachineError) {
+        throw (VirtualMachineError) recordErr;
+      }
       // Never mask original connection error if metrics fail or instance name could not resolve.
     }
   }

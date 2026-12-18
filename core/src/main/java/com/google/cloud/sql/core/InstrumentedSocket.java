@@ -33,10 +33,12 @@ import java.net.SocketAddress;
 import java.net.SocketException;
 import java.net.SocketOption;
 import java.nio.channels.SocketChannel;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiFunction;
 import javax.net.ssl.HandshakeCompletedListener;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSession;
@@ -290,11 +292,6 @@ final class InstrumentedSocket extends SSLSocket {
   }
 
   @Override
-  public void setPerformancePreferences(int connectionTime, int latency, int bandwidth) {
-    delegate.setPerformancePreferences(connectionTime, latency, bandwidth);
-  }
-
-  @Override
   public String toString() {
     return delegate.toString();
   }
@@ -408,12 +405,54 @@ final class InstrumentedSocket extends SSLSocket {
       socketMethod("setOption", SocketOption.class, Object.class);
   private static final Method GET_OPTION = socketMethod("getOption", SocketOption.class);
   private static final Method SUPPORTED_OPTIONS = socketMethod("supportedOptions");
+  private static final Method GET_APPLICATION_PROTOCOL = sslSocketMethod("getApplicationProtocol");
+  private static final Method GET_HANDSHAKE_APPLICATION_PROTOCOL =
+      sslSocketMethod("getHandshakeApplicationProtocol");
+  private static final Method SET_HANDSHAKE_APPLICATION_PROTOCOL_SELECTOR =
+      sslSocketMethod("setHandshakeApplicationProtocolSelector", BiFunction.class);
+  private static final Method GET_HANDSHAKE_APPLICATION_PROTOCOL_SELECTOR =
+      sslSocketMethod("getHandshakeApplicationProtocolSelector");
 
   private static Method socketMethod(String name, Class<?>... parameterTypes) {
     try {
       return Socket.class.getMethod(name, parameterTypes);
     } catch (NoSuchMethodException e) {
       return null;
+    }
+  }
+
+  private static Method sslSocketMethod(String name, Class<?>... parameterTypes) {
+    try {
+      return SSLSocket.class.getMethod(name, parameterTypes);
+    } catch (NoSuchMethodException e) {
+      return null;
+    }
+  }
+
+  public String getApplicationProtocol() {
+    return (String) invokeUncheckedOnDelegate(GET_APPLICATION_PROTOCOL);
+  }
+
+  public String getHandshakeApplicationProtocol() {
+    return (String) invokeUncheckedOnDelegate(GET_HANDSHAKE_APPLICATION_PROTOCOL);
+  }
+
+  public void setHandshakeApplicationProtocolSelector(
+      BiFunction<SSLSocket, List<String>, String> selector) {
+    invokeUncheckedOnDelegate(SET_HANDSHAKE_APPLICATION_PROTOCOL_SELECTOR, selector);
+  }
+
+  @SuppressWarnings("unchecked")
+  public BiFunction<SSLSocket, List<String>, String> getHandshakeApplicationProtocolSelector() {
+    return (BiFunction<SSLSocket, List<String>, String>)
+        invokeUncheckedOnDelegate(GET_HANDSHAKE_APPLICATION_PROTOCOL_SELECTOR);
+  }
+
+  private Object invokeUncheckedOnDelegate(Method method, Object... args) {
+    try {
+      return invokeOnDelegate(method, args);
+    } catch (IOException e) {
+      throw new AssertionError(e);
     }
   }
 
@@ -523,6 +562,9 @@ final class InstrumentedSocket extends SSLSocket {
       try {
         bookkeeping.recordClose();
       } catch (Throwable e) {
+        if (e instanceof VirtualMachineError) {
+          throw (VirtualMachineError) e;
+        }
         logger.debug("Failed to report the close of a connection.", e);
       }
     }
@@ -538,10 +580,16 @@ final class InstrumentedSocket extends SSLSocket {
           try {
             bookkeeping.recordClose();
           } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) {
+              throw (VirtualMachineError) e;
+            }
             logger.debug("Failed to report the close of an abandoned connection.", e);
           }
         }
       } catch (Throwable e) {
+        if (e instanceof VirtualMachineError) {
+          throw (VirtualMachineError) e;
+        }
         logger.debug("Unexpected error while reaping abandoned connections.", e);
       }
     }

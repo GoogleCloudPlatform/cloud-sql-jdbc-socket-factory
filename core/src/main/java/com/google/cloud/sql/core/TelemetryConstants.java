@@ -48,8 +48,11 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.naming.NamingException;
 
 /** Constants, histogram buckets, environment detectors, and error classification for metrics. */
@@ -118,6 +121,13 @@ final class TelemetryConstants {
   static final String CONNECTION_PART = "connection_part";
   static final String STATUS = "status";
 
+  static final Set<String> METRIC_LABEL_KEYS =
+      Collections.unmodifiableSet(
+          new HashSet<>(
+              Arrays.asList(INSTANCE_AUTH_TYPE, INSTANCE_IP_TYPE, CONNECTION_PART, STATUS)));
+
+  static final String OTEL_METRIC_OVERFLOW_KEY = "otel.metric.overflow";
+
   // Label values (lowercase snake_case).
   static final String UNKNOWN_VALUE = "unknown";
   static final String CONNECT_SUCCESS = "success";
@@ -139,12 +149,16 @@ final class TelemetryConstants {
   static final String ENGINE_SQLSERVER = "sqlserver";
 
   static final long DEFAULT_EXPORT_INTERVAL_MS = TimeUnit.SECONDS.toMillis(60);
-  static final long SHUTDOWN_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(3);
+  static final long SHUTDOWN_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(5);
+  static final long INIT_WAIT_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(2);
   static final long EXPORT_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(15);
   static final int METADATA_TIMEOUT_MS = 2000;
   static final int MAX_METADATA_RESPONSE_BYTES = 4096;
   static final int MAX_BATCH_WRITE = 200;
   static final int MAX_INBOUND_METADATA_SIZE = 16 * 1024;
+  static final int MAX_PROJECT_PROVIDERS = 32;
+  static final int MAX_PENDING_RECORDERS = 32;
+  static final int MAX_PENDING_EVENTS_PER_RECORDER = 256;
 
   static final long PERMANENT_EXPORT_ERROR_INITIAL_BACKOFF_MS = TimeUnit.MINUTES.toMillis(10);
   static final long PERMANENT_EXPORT_ERROR_MAX_BACKOFF_MS = TimeUnit.HOURS.toMillis(1);
@@ -152,10 +166,36 @@ final class TelemetryConstants {
   static final long TRANSIENT_EXPORT_ERROR_MAX_BACKOFF_MS = TimeUnit.MINUTES.toMillis(16);
   static final double BACKOFF_JITTER = 0.2;
 
-  static final String METADATA_ZONE_URL =
-      "http://metadata.google.internal/computeMetadata/v1/instance/zone";
+  static final String METADATA_BASE_URL = "http://169.254.169.254/computeMetadata/v1";
+  static final String METADATA_ZONE_URL = METADATA_BASE_URL + "/instance/zone";
   static final String METADATA_EMAIL_URL =
-      "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email";
+      METADATA_BASE_URL + "/instance/service-accounts/default/email";
+  static final String METADATA_UNIVERSE_URL = METADATA_BASE_URL + "/universe/universe-domain";
+
+  private static final Pattern ZONE_PATH_PATTERN =
+      Pattern.compile("^(?:projects/[a-z0-9-]+/zones/)?([a-z][a-z0-9-]{0,62})$");
+  private static final Pattern CLIENT_REGION_PATTERN = Pattern.compile("^[a-z][a-z0-9-]{0,62}$");
+  private static final Pattern ANSI_ESCAPE_PATTERN =
+      Pattern.compile(
+          "\u001B(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)|.)");
+  private static final Pattern CONTROL_CHARS_PATTERN =
+      Pattern.compile("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F-\\x9F]");
+  private static final ConcurrentHashMap<String, MetadataResponse> METADATA_RESPONSE_CACHE =
+      new ConcurrentHashMap<>();
+
+  static final class MetadataResponse {
+    final int statusCode;
+    final String body;
+
+    MetadataResponse(int statusCode, String body) {
+      this.statusCode = statusCode;
+      this.body = body;
+    }
+  }
+
+  static void resetMetadataCacheForTests() {
+    METADATA_RESPONSE_CACHE.clear();
+  }
 
   static final List<Double> CONNECT_LATENCY_BUCKETS_MS = exponentialBuckets(1.0, 300_000.0, 20);
   static final List<Double> CONNECTION_DURATION_BUCKETS_S = exponentialBuckets(0.1, 86_400.0, 50);
@@ -179,19 +219,43 @@ final class TelemetryConstants {
     if (endpoint == null) {
       return true;
     }
+    // Check raw string BEFORE trim() because String.trim() strips control chars <= 0x20 like \0.
+    for (int i = 0; i < endpoint.length(); i++) {
+      char ch = endpoint.charAt(i);
+      if (ch < 0x20 || ch == 0x7F || ch == '\\') {
+        return false;
+      }
+    }
     String trimmed = endpoint.trim();
     if (trimmed.isEmpty()) {
       return true;
     }
+    if (trimmed.indexOf('@') >= 0 || trimmed.indexOf(' ') >= 0) {
+      return false;
+    }
     try {
       String normalized = trimmed.contains("://") ? trimmed : "https://" + trimmed;
-      String host = new URI(normalized).getHost();
-      if (host == null) {
+      URI uri = new URI(normalized);
+      if (!"https".equalsIgnoreCase(uri.getScheme())) {
+        return false;
+      }
+      if (uri.getRawUserInfo() != null) {
+        return false;
+      }
+      int port = uri.getPort();
+      if (port != -1 && port != 443) {
+        return false;
+      }
+      String host = uri.getHost();
+      if (host == null || host.isEmpty()) {
         return false;
       }
       String lower = host.toLowerCase(Locale.ROOT);
-      while (lower.endsWith(".")) {
+      if (lower.endsWith(".")) {
         lower = lower.substring(0, lower.length() - 1);
+      }
+      if (lower.isEmpty() || lower.startsWith(".") || lower.contains("..")) {
+        return false;
       }
       return lower.equals(DEFAULT_UNIVERSE_DOMAIN) || lower.endsWith("." + DEFAULT_UNIVERSE_DOMAIN);
     } catch (Exception e) {
@@ -237,8 +301,14 @@ final class TelemetryConstants {
     return UNKNOWN_VALUE;
   }
 
-  static String queryMetadata(String urlStr) {
+  static MetadataResponse queryMetadataResponse(String urlStr) {
+    return METADATA_RESPONSE_CACHE.computeIfAbsent(
+        urlStr, TelemetryConstants::fetchMetadataUncached);
+  }
+
+  private static MetadataResponse fetchMetadataUncached(String urlStr) {
     HttpURLConnection conn = null;
+    long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(METADATA_TIMEOUT_MS);
     try {
       URL url = new URL(urlStr);
       conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
@@ -246,14 +316,25 @@ final class TelemetryConstants {
       conn.setConnectTimeout(METADATA_TIMEOUT_MS);
       conn.setReadTimeout(METADATA_TIMEOUT_MS);
       conn.setRequestProperty("Metadata-Flavor", "Google");
-      if (conn.getResponseCode() == 200
-          && "Google".equals(conn.getHeaderField("Metadata-Flavor"))) {
+      int status = conn.getResponseCode();
+      if (!"Google".equals(conn.getHeaderField("Metadata-Flavor"))) {
+        return new MetadataResponse(-1, null);
+      }
+      if (status == 200) {
         try (InputStream in = conn.getInputStream()) {
           ByteArrayOutputStream out = new ByteArrayOutputStream();
           byte[] buf = new byte[512];
           int remaining = MAX_METADATA_RESPONSE_BYTES;
-          int n;
-          while (remaining > 0 && (n = in.read(buf, 0, Math.min(buf.length, remaining))) != -1) {
+          while (remaining > 0) {
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+            if (remainingMs <= 0L) {
+              return new MetadataResponse(-1, null);
+            }
+            conn.setReadTimeout((int) Math.min(METADATA_TIMEOUT_MS, remainingMs));
+            int n = in.read(buf, 0, Math.min(buf.length, remaining));
+            if (n == -1) {
+              break;
+            }
             out.write(buf, 0, n);
             remaining -= n;
           }
@@ -263,15 +344,40 @@ final class TelemetryConstants {
             body = body.substring(0, newline);
           }
           String trimmed = body.trim();
-          return trimmed.isEmpty() ? null : trimmed;
+          return new MetadataResponse(status, trimmed.isEmpty() ? null : trimmed);
         }
       }
+      return new MetadataResponse(status, null);
     } catch (Exception ignored) {
       // Off-GCP or metadata unreachable.
+      return new MetadataResponse(-1, null);
     } finally {
       if (conn != null) {
         conn.disconnect();
       }
+    }
+  }
+
+  static String queryMetadata(String urlStr) {
+    MetadataResponse resp = queryMetadataResponse(urlStr);
+    return resp.statusCode == 200 ? resp.body : null;
+  }
+
+  static String queryMetadataUniverseDomain(Function<String, String> metadataFetcherOverride) {
+    if (metadataFetcherOverride != null) {
+      String overridden = metadataFetcherOverride.apply(METADATA_UNIVERSE_URL);
+      if (overridden == null) {
+        return DEFAULT_UNIVERSE_DOMAIN;
+      }
+      String trimmed = overridden.trim().toLowerCase(Locale.ROOT);
+      return trimmed.isEmpty() ? null : trimmed;
+    }
+    MetadataResponse resp = queryMetadataResponse(METADATA_UNIVERSE_URL);
+    if (resp.statusCode == 200 && resp.body != null && !resp.body.isEmpty()) {
+      return resp.body.trim().toLowerCase(Locale.ROOT);
+    }
+    if (resp.statusCode == 404) {
+      return DEFAULT_UNIVERSE_DOMAIN;
     }
     return null;
   }
@@ -280,17 +386,18 @@ final class TelemetryConstants {
     if (zoneText == null) {
       return UNKNOWN_VALUE;
     }
-    String trimmed = zoneText.trim();
+    String trimmed = zoneText.trim().toLowerCase(Locale.ROOT);
     if (trimmed.isEmpty()) {
       return UNKNOWN_VALUE;
     }
-    int slash = trimmed.lastIndexOf('/');
-    String zone = slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
-    int dash = zone.lastIndexOf('-');
-    if (dash > 0) {
-      return zone.substring(0, dash).toLowerCase(Locale.ROOT);
+    Matcher matcher = ZONE_PATH_PATTERN.matcher(trimmed);
+    if (!matcher.matches()) {
+      return UNKNOWN_VALUE;
     }
-    return zone.toLowerCase(Locale.ROOT);
+    String zone = matcher.group(1);
+    int dash = zone.lastIndexOf('-');
+    String candidate = dash > 0 ? zone.substring(0, dash) : zone;
+    return CLIENT_REGION_PATTERN.matcher(candidate).matches() ? candidate : UNKNOWN_VALUE;
   }
 
   static String detectComputePlatform(Function<String, String> envGetter, boolean onGce) {
@@ -519,6 +626,15 @@ final class TelemetryConstants {
     return null;
   }
 
+  static String sanitizeForLog(String value) {
+    if (value == null || value.isEmpty()) {
+      return "";
+    }
+    String cleaned = ANSI_ESCAPE_PATTERN.matcher(value).replaceAll("");
+    cleaned = CONTROL_CHARS_PATTERN.matcher(cleaned).replaceAll("");
+    return cleaned.replaceAll("\\s+", " ").trim();
+  }
+
   static String singleLine(Throwable t) {
     if (t == null) {
       return "";
@@ -527,6 +643,6 @@ final class TelemetryConstants {
     if (msg == null || msg.isEmpty()) {
       msg = t.toString();
     }
-    return msg.replaceAll("\\s+", " ").trim();
+    return sanitizeForLog(msg);
   }
 }
