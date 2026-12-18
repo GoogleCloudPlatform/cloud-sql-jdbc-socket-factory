@@ -143,6 +143,9 @@ public class ConnectorMetricsTest extends CloudSqlCoreTestingBase {
 
   @After
   public void tearDown() throws Exception {
+    TelemetryManager.clientFactoryOverride = null;
+    TelemetryManager.metadataFetcherOverride = null;
+    TelemetryConstants.resetMetadataCacheForTests();
     if (sslServer != null) {
       sslServer.stop();
     }

@@ -196,9 +196,12 @@ final class TelemetryManager {
         });
   }
 
-  /** Waits up to {@code timeoutMs} for async telemetry initialization to finish, fail-open. */
+  /**
+   * Waits up to {@code timeoutMs} for async telemetry initialization (including {@link
+   * PendingRecorder} replay) to finish, fail-open.
+   */
   void awaitInitialization(long timeoutMs) {
-    if (initialized || !enabled || closed) {
+    if (initFuture.isDone() || !enabled || closed) {
       return;
     }
     try {

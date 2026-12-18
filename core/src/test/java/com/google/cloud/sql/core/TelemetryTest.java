@@ -1502,4 +1502,62 @@ public class TelemetryTest {
       keyFileOnGce.shutdown();
     }
   }
+
+  @Test
+  public void testShutdownWaitsForPendingRecorderReplayBeforeFlushing() throws Exception {
+    CountDownLatch initEntered = new CountDownLatch(1);
+    CountDownLatch releaseInit = new CountDownLatch(1);
+    TelemetryManager.metadataFetcherOverride = url -> null;
+    TelemetryManager.clientFactoryOverride =
+        (creds, universeDomain, quotaProject, userAgent) -> {
+          initEntered.countDown();
+          try {
+            if (!releaseInit.await(5, TimeUnit.SECONDS)) {
+              throw new IOException("Timed out waiting for releaseInit");
+            }
+          } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted", ie);
+          }
+          return metricClient;
+        };
+
+    TelemetryManager manager =
+        new TelemetryManager(
+            new ConnectorConfig.Builder().build(),
+            new StubCredentialFactory(),
+            "ua",
+            "1.31.3",
+            k -> null);
+    CloudSqlInstanceName instanceName = new CloudSqlInstanceName("my-proj:us-central1:my-inst");
+    MetricAttributes failAttrs =
+        MetricAttributes.failure(
+            AuthType.PASSWORD,
+            IpType.PUBLIC,
+            TelemetryConstants.PART_CLIENT_TO_PROXY,
+            TelemetryConstants.STATUS_AUTH_ERROR);
+
+    MetricRecorder pending =
+        manager.getRecorder(instanceName, TelemetryConstants.UNKNOWN_VALUE, false);
+    pending.recordConnectLatencies(failAttrs, 5.0);
+    pending.recordOpenConnectionCount(failAttrs);
+
+    assertThat(initEntered.await(5, TimeUnit.SECONDS)).isTrue();
+    // Release async init from another thread shortly after shutdown() begins so shutdown() must
+    // block on initFuture (including PendingRecorder replay after initialized=true) before flush.
+    executor.schedule(releaseInit::countDown, 25, TimeUnit.MILLISECONDS);
+    manager.shutdown();
+
+    List<TimeSeries> openCounts = new ArrayList<>();
+    for (CreateTimeSeriesRequest req : fakeService.requests) {
+      for (TimeSeries ts : req.getTimeSeriesList()) {
+        if ((TelemetryConstants.METRIC_PREFIX + "/" + TelemetryConstants.OPEN_CONNECTION_COUNT)
+            .equals(ts.getMetric().getType())) {
+          openCounts.add(ts);
+        }
+      }
+    }
+    assertThat(openCounts).hasSize(1);
+    assertThat(openCounts.get(0).getMetric().getLabelsMap()).containsEntry("status", "auth_error");
+  }
 }
