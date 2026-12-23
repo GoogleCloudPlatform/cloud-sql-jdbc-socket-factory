@@ -263,27 +263,27 @@
       <dependency>
         <groupId>io.grpc</groupId>
         <artifactId>grpc-api</artifactId>
-        <version>1.85.1</version>
+        <version>1.86.0</version>
       </dependency>
       <dependency>
         <groupId>io.grpc</groupId>
         <artifactId>grpc-context</artifactId>
-        <version>1.85.1</version>
+        <version>1.86.0</version>
       </dependency>
       <dependency>
         <groupId>io.grpc</groupId>
         <artifactId>grpc-testing</artifactId>
-        <version>1.85.1</version>
+        <version>1.86.0</version>
       </dependency>
       <dependency>
         <groupId>io.grpc</groupId>
         <artifactId>grpc-inprocess</artifactId>
-        <version>1.85.1</version>
+        <version>1.86.0</version>
       </dependency>
       <dependency>
         <groupId>io.grpc</groupId>
         <artifactId>grpc-stub</artifactId>
-        <version>1.85.1</version>
+        <version>1.86.0</version>
         <scope>test</scope>
       </dependency>
 
@@ -300,12 +300,12 @@
       <dependency>
         <groupId>io.projectreactor</groupId>
         <artifactId>reactor-core</artifactId>
-        <version>3.9.0</version>
+        <version>3.9.1</version>
       </dependency>
       <dependency>
         <groupId>io.projectreactor.netty</groupId>
         <artifactId>reactor-netty</artifactId>
-        <version>1.4.0</version>
+        <version>1.4.1</version>
       </dependency>
       <dependency>
         <groupId>io.netty</groupId>
@@ -366,7 +366,7 @@
       <dependency>
         <groupId>io.r2dbc</groupId>
         <artifactId>r2dbc-pool</artifactId>
-        <version>1.0.2.RELEASE</version>
+        <version>1.0.3.RELEASE</version>
         <scope>test</scope>
       </dependency>
       <dependency>
@@ -561,7 +561,7 @@
     <plugin>
       <groupId>org.apache.maven.plugins</groupId>
       <artifactId>maven-surefire-plugin</artifactId>
-      <version>3.6.1</version>
+      <version>3.7.0</version>
       <configuration>
         <reportNameSuffix>sponge_log</reportNameSuffix>
         <trimStackTrace>false</trimStackTrace>
@@ -731,7 +731,7 @@
         <plugins>
           <plugin>
             <artifactId>maven-surefire-plugin</artifactId>
-            <version>3.6.1</version>
+            <version>3.7.0</version>
             <executions>
               <execution>
                 <phase>integration-test</phase>
@@ -991,7 +991,7 @@
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-source-plugin</artifactId>
-            <version>3.4.0</version>
+            <version>3.5.0</version>
             <executions>
               <execution>
                 <id>attach-sources</id>
@@ -1105,7 +1105,7 @@
         <plugins>
           <plugin>
             <artifactId>maven-surefire-plugin</artifactId>
-            <version>3.6.1</version>
+            <version>3.7.0</version>
             <executions>
               <execution>
                 <phase>integration-test</phase>
