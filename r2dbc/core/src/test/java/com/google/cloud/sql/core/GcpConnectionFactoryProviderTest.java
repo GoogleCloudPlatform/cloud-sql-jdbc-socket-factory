@@ -21,6 +21,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeTrue;
 
 import com.google.cloud.sql.AuthType;
+import com.google.cloud.sql.ComputePlatform;
 import com.google.cloud.sql.ConnectorConfig;
 import com.google.cloud.sql.IpType;
 import com.google.cloud.sql.RefreshStrategy;
@@ -122,6 +123,9 @@ public class GcpConnectionFactoryProviderTest extends CloudSqlCoreTestingBase {
     options.option(GcpConnectionFactoryProvider.UNIVERSE_DOMAIN, "domain.google.com");
     options.option(GcpConnectionFactoryProvider.REFRESH_STRATEGY, "lazy");
     options.option(GcpConnectionFactoryProvider.TLS_PROVIDER, "conscrypt");
+    options.option(GcpConnectionFactoryProvider.ENABLE_BUILTIN_METRICS, false);
+    options.option(GcpConnectionFactoryProvider.APPLICATION_NAME, "r2dbc-app");
+    options.option(GcpConnectionFactoryProvider.COMPUTE_PLATFORM, "cloud_run");
 
     StubConnectionFactory factory = configureConnection(options.build());
     ConnectionConfig config = factory.config;
@@ -140,6 +144,10 @@ public class GcpConnectionFactoryProviderTest extends CloudSqlCoreTestingBase {
     assertThat(config.getConnectorConfig().getRefreshStrategy()).isEqualTo(RefreshStrategy.LAZY);
     assertThat(config.getConnectorConfig().getSecurityProviderLibrary())
         .isEqualTo(SecurityProviderLibrary.CONSCRYPT);
+    assertThat(config.getConnectorConfig().getEnableBuiltInMetrics()).isFalse();
+    assertThat(config.getConnectorConfig().getApplicationName()).isEqualTo("r2dbc-app");
+    assertThat(config.getConnectorConfig().getComputePlatform())
+        .isEqualTo(ComputePlatform.CLOUD_RUN);
   }
 
   @Test

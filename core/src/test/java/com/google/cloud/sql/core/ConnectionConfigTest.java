@@ -20,6 +20,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.cloud.sql.AuthType;
+import com.google.cloud.sql.ComputePlatform;
 import com.google.cloud.sql.ConnectorConfig;
 import com.google.cloud.sql.IpType;
 import com.google.cloud.sql.RefreshStrategy;
@@ -230,5 +231,47 @@ public class ConnectionConfigTest {
     org.junit.Assert.assertThrows(
         IllegalArgumentException.class,
         () -> ConnectionConfig.fromConnectionProperties(invalidProps));
+  }
+
+  @Test
+  public void testConfigFromProps_BuiltInMetrics() {
+    Properties props = new Properties();
+    props.setProperty(ConnectionConfig.CLOUD_SQL_INSTANCE_PROPERTY, "proj:region:inst");
+
+    ConnectorConfig defaults =
+        ConnectionConfig.fromConnectionProperties(props).getConnectorConfig();
+    assertThat(defaults.getEnableBuiltInMetrics()).isNull();
+    assertThat(defaults.getApplicationName()).isNull();
+    assertThat(defaults.getComputePlatform()).isNull();
+
+    props.setProperty(ConnectionConfig.CLOUD_SQL_ENABLE_BUILTIN_METRICS_PROPERTY, "false");
+    props.setProperty(ConnectionConfig.CLOUD_SQL_APPLICATION_NAME_PROPERTY, "orders-api");
+    props.setProperty(ConnectionConfig.CLOUD_SQL_COMPUTE_PLATFORM_PROPERTY, "cloud_run");
+
+    ConnectorConfig parsed = ConnectionConfig.fromConnectionProperties(props).getConnectorConfig();
+    assertThat(parsed.getEnableBuiltInMetrics()).isFalse();
+    assertThat(parsed.getApplicationName()).isEqualTo("orders-api");
+    assertThat(parsed.getComputePlatform()).isEqualTo(ComputePlatform.CLOUD_RUN);
+
+    props.setProperty(ConnectionConfig.CLOUD_SQL_ENABLE_BUILTIN_METRICS_PROPERTY, "TRUE");
+    props.setProperty(ConnectionConfig.CLOUD_SQL_COMPUTE_PLATFORM_PROPERTY, "  GKE ");
+    ConnectorConfig parsedUpper =
+        ConnectionConfig.fromConnectionProperties(props).getConnectorConfig();
+    assertThat(parsedUpper.getEnableBuiltInMetrics()).isTrue();
+    assertThat(parsedUpper.getComputePlatform()).isEqualTo(ComputePlatform.GKE);
+
+    Properties invalidBool = new Properties();
+    invalidBool.setProperty(ConnectionConfig.CLOUD_SQL_INSTANCE_PROPERTY, "proj:region:inst");
+    invalidBool.setProperty(ConnectionConfig.CLOUD_SQL_ENABLE_BUILTIN_METRICS_PROPERTY, "maybe");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ConnectionConfig.fromConnectionProperties(invalidBool));
+
+    Properties invalidPlatform = new Properties();
+    invalidPlatform.setProperty(ConnectionConfig.CLOUD_SQL_INSTANCE_PROPERTY, "proj:region:inst");
+    invalidPlatform.setProperty(ConnectionConfig.CLOUD_SQL_COMPUTE_PLATFORM_PROPERTY, "lambda");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ConnectionConfig.fromConnectionProperties(invalidPlatform));
   }
 }

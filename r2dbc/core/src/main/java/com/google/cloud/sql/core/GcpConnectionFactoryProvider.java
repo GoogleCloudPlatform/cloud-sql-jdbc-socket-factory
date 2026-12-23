@@ -22,6 +22,7 @@ import static io.r2dbc.spi.ConnectionFactoryOptions.HOST;
 import static io.r2dbc.spi.ConnectionFactoryOptions.PROTOCOL;
 
 import com.google.cloud.sql.AuthType;
+import com.google.cloud.sql.ComputePlatform;
 import com.google.cloud.sql.ConnectorConfig;
 import com.google.cloud.sql.RefreshStrategy;
 import com.google.cloud.sql.SecurityProviderLibrary;
@@ -66,6 +67,11 @@ public abstract class GcpConnectionFactoryProvider implements ConnectionFactoryP
    * Accepts a {@link SecurityProviderLibrary} or its name (case-insensitive).
    */
   public static final Option<Object> TLS_PROVIDER = Option.valueOf("TLS_PROVIDER");
+
+  public static final Option<Object> ENABLE_BUILTIN_METRICS =
+      Option.valueOf("ENABLE_BUILTIN_METRICS");
+  public static final Option<String> APPLICATION_NAME = Option.valueOf("APPLICATION_NAME");
+  public static final Option<Object> COMPUTE_PLATFORM = Option.valueOf("COMPUTE_PLATFORM");
 
   private static final String TLS_1_3 = "TLSv1.3";
   private static final String TLS_1_2 = "TLSv1.2";
@@ -139,6 +145,12 @@ public abstract class GcpConnectionFactoryProvider implements ConnectionFactoryP
             : RefreshStrategy.BACKGROUND;
     final SecurityProviderLibrary securityProviderLibrary =
         parseSecurityProviderLibrary(connectionFactoryOptions.getValue(TLS_PROVIDER));
+    final Boolean enableBuiltInMetrics =
+        parseBooleanOption(
+            connectionFactoryOptions.getValue(ENABLE_BUILTIN_METRICS), ENABLE_BUILTIN_METRICS);
+    final String applicationName = (String) connectionFactoryOptions.getValue(APPLICATION_NAME);
+    final ComputePlatform computePlatform =
+        parseComputePlatform(connectionFactoryOptions.getValue(COMPUTE_PLATFORM));
 
     final String r2dbcHostname = (String) connectionFactoryOptions.getRequiredValue(HOST);
     final String cloudSqlInstance;
@@ -170,6 +182,9 @@ public abstract class GcpConnectionFactoryProvider implements ConnectionFactoryP
                     .withUniverseDomain(universeDomain)
                     .withRefreshStrategy(refreshStrategy)
                     .withSecurityProviderLibrary(securityProviderLibrary)
+                    .withEnableBuiltInMetrics(enableBuiltInMetrics)
+                    .withApplicationName(applicationName)
+                    .withComputePlatform(computePlatform)
                     .build())
             .build();
 
@@ -285,6 +300,47 @@ public abstract class GcpConnectionFactoryProvider implements ConnectionFactoryP
             "Invalid %s option type %s. Use a SecurityProviderLibrary or one of JDK, AUTO,"
                 + " CONSCRYPT.",
             TLS_PROVIDER.name(), value.getClass().getName()));
+  }
+
+  static Boolean parseBooleanOption(Object value, Option<?> option) {
+    if (value == null) {
+      return null;
+    }
+    if (value instanceof Boolean) {
+      return (Boolean) value;
+    }
+    if (value instanceof CharSequence) {
+      String trimmed = value.toString().trim();
+      if (trimmed.isEmpty()) {
+        return null;
+      }
+      if ("true".equalsIgnoreCase(trimmed)) {
+        return Boolean.TRUE;
+      }
+      if ("false".equalsIgnoreCase(trimmed)) {
+        return Boolean.FALSE;
+      }
+    }
+    throw new IllegalArgumentException(
+        String.format(
+            "Invalid value for %s: %s. Valid values are true or false.", option.name(), value));
+  }
+
+  static ComputePlatform parseComputePlatform(Object value) {
+    if (value == null) {
+      return null;
+    }
+    if (value instanceof ComputePlatform) {
+      return (ComputePlatform) value;
+    }
+    if (value instanceof CharSequence) {
+      String s = value.toString().trim();
+      return s.isEmpty() ? null : ComputePlatform.fromString(s);
+    }
+    throw new IllegalArgumentException(
+        String.format(
+            "Invalid %s option type %s. Use a ComputePlatform or valid platform name.",
+            COMPUTE_PLATFORM.name(), value.getClass().getName()));
   }
 
   /**

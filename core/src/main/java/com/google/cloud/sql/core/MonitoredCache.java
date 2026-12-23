@@ -28,7 +28,6 @@ import java.util.TimerTask;
 import java.util.WeakHashMap;
 import java.util.function.Function;
 import javax.naming.NameNotFoundException;
-import javax.net.ssl.SSLSocket;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -202,7 +201,7 @@ class MonitoredCache implements ConnectionInfoCache {
     cache.recordIamPrincipal(user, database);
   }
 
-  synchronized void addSocket(SSLSocket socket) {
+  synchronized void addSocket(Socket socket) {
     // Only add the socket if this was configured using a domain name,
     // and therefore the background socket cleanup task is running.
     if (!Strings.isNullOrEmpty(cache.getConfig().getDomainName())) {

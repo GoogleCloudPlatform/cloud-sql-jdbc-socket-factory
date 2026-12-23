@@ -66,33 +66,52 @@ class ConnectionInfo {
     return sslData;
   }
 
-  List<String> getPreferredIps(List<IpType> ipTypes) {
+  private static final class ResolvedIps {
+    final List<String> ips;
+    final IpType resolvedType;
+
+    ResolvedIps(List<String> ips, IpType resolvedType) {
+      this.ips = ips;
+      this.resolvedType = resolvedType;
+    }
+  }
+
+  private ResolvedIps resolvePreferredIps(List<IpType> ipTypes) {
     if (ipTypes == null || ipTypes.isEmpty()) {
-      return Collections.emptyList();
+      return new ResolvedIps(Collections.emptyList(), null);
     }
     for (IpType ipType : ipTypes) {
-      List<String> preferredIps;
       if (ipType == IpType.SQL_DATA) {
-        preferredIps = getIpAddrs().get(IpType.PRIVATE);
-        if (preferredIps == null || preferredIps.isEmpty()) {
-          preferredIps = getIpAddrs().get(IpType.PSC);
+        List<String> preferredIps = getIpAddrs().get(IpType.PRIVATE);
+        if (preferredIps != null && !preferredIps.isEmpty()) {
+          return new ResolvedIps(preferredIps, IpType.PRIVATE);
         }
-        if (preferredIps == null || preferredIps.isEmpty()) {
-          preferredIps = getIpAddrs().get(IpType.PUBLIC);
+        preferredIps = getIpAddrs().get(IpType.PSC);
+        if (preferredIps != null && !preferredIps.isEmpty()) {
+          return new ResolvedIps(preferredIps, IpType.PSC);
+        }
+        preferredIps = getIpAddrs().get(IpType.PUBLIC);
+        if (preferredIps != null && !preferredIps.isEmpty()) {
+          return new ResolvedIps(preferredIps, IpType.PUBLIC);
         }
       } else {
-        preferredIps = getIpAddrs().get(ipType);
-      }
-      if (preferredIps != null && !preferredIps.isEmpty()) {
-        return preferredIps;
+        List<String> preferredIps = getIpAddrs().get(ipType);
+        if (preferredIps != null && !preferredIps.isEmpty()) {
+          return new ResolvedIps(preferredIps, ipType);
+        }
       }
     }
-    return Collections.emptyList();
+    return new ResolvedIps(Collections.emptyList(), null);
+  }
+
+  List<String> getPreferredIps(List<IpType> ipTypes) {
+    return resolvePreferredIps(ipTypes).ips;
   }
 
   ConnectionMetadata toConnectionMetadata(
       ConnectionConfig config, CloudSqlInstanceName instanceName) {
-    List<String> preferredIps = getPreferredIps(config.getIpTypes());
+    ResolvedIps resolved = resolvePreferredIps(config.getIpTypes());
+    List<String> preferredIps = resolved.ips;
     if (preferredIps.isEmpty()) {
       throw new IllegalArgumentException(
           String.format(
@@ -117,6 +136,8 @@ class ConnectionInfo {
         instanceMetadata.getMdxProtocolSupport(),
         instanceMetadata.getDatabaseVersion(),
         securityProviderLibrary,
-        sslData.isSslContextSupportsPqc());
+        sslData.isSslContextSupportsPqc(),
+        resolved.resolvedType,
+        instanceName);
   }
 }
