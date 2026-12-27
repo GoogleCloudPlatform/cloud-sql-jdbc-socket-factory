@@ -23,13 +23,14 @@ import io.r2dbc.spi.IsolationLevel;
 import io.r2dbc.spi.Statement;
 import io.r2dbc.spi.TransactionDefinition;
 import io.r2dbc.spi.ValidationDepth;
+import io.r2dbc.spi.Wrapped;
 import java.time.Duration;
 import org.reactivestreams.Publisher;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 /** {@link CloudSqlConnection} for connecting to Cloud SQL instances via R2DBC protocol. */
-public class CloudSqlConnection implements Connection {
+public class CloudSqlConnection implements Connection, Wrapped<Connection> {
   private final Connection delegate;
   private final ConnectionConfig config;
 
@@ -37,6 +38,12 @@ public class CloudSqlConnection implements Connection {
   public CloudSqlConnection(ConnectionConfig config, Connection delegate) {
     this.config = config;
     this.delegate = delegate;
+  }
+
+  /** Returns the underlying driver connection for access to driver-specific APIs. */
+  @Override
+  public Connection unwrap() {
+    return delegate;
   }
 
   @Override
