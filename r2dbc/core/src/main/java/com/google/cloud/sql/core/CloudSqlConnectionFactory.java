@@ -24,6 +24,7 @@ import io.r2dbc.spi.ConnectionFactory;
 import io.r2dbc.spi.ConnectionFactoryMetadata;
 import io.r2dbc.spi.ConnectionFactoryOptions;
 import io.r2dbc.spi.ConnectionFactoryProvider;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.reactivestreams.Publisher;
 import reactor.core.publisher.Mono;
@@ -35,36 +36,95 @@ public class CloudSqlConnectionFactory implements ConnectionFactory {
   private final Supplier<ConnectionFactoryProvider> supplier;
   private final ConnectionFactoryOptions.Builder builder;
   private final ConnectionConfig config;
+  private final Supplier<InternalConnectorRegistry> registrySupplier;
 
   /** Creates an instance of ConnectionFactory that pulls and sets host ip before delegating. */
   public CloudSqlConnectionFactory(
       ConnectionConfig config,
       Supplier<ConnectionFactoryProvider> supplier,
       ConnectionFactoryOptions.Builder builder) {
+    this(config, supplier, builder, InternalConnectorRegistry::getInstance);
+  }
+
+  CloudSqlConnectionFactory(
+      ConnectionConfig config,
+      Supplier<ConnectionFactoryProvider> supplier,
+      ConnectionFactoryOptions.Builder builder,
+      Supplier<InternalConnectorRegistry> registrySupplier) {
     this.config = config;
     this.supplier = supplier;
     this.builder = builder;
+    this.registrySupplier = registrySupplier;
+  }
+
+  private enum DeliveryState {
+    OPEN,
+    DELIVERED,
+    CANCELLED
   }
 
   @Override
   public Publisher<? extends Connection> create() {
-    String hostIp =
-        InternalConnectorRegistry.getInstance()
-            .getConnectionMetadata(config)
-            .getPreferredIpAddresses()
-            .get(0);
-    builder.option(HOST, hostIp).option(PORT, SERVER_PROXY_PORT);
-    return Mono.from(supplier.get().create(builder.build()).create())
-        .map(c -> new CloudSqlConnection(config, c));
+    return Mono.defer(
+            () -> {
+              long startTimeNanos = System.nanoTime();
+              InternalConnectorRegistry registry = registrySupplier.get();
+              ConnectionMetadata metadata;
+              try {
+                metadata = registry.getConnectionMetadata(config);
+              } catch (RuntimeException err) {
+                registry.recordR2dbcConnectionFailure(config, null, startTimeNanos, err, true);
+                return Mono.error(err);
+              }
+              Publisher<? extends Connection> delegatePublisher;
+              try {
+                String hostIp = metadata.getPreferredIpAddresses().get(0);
+                builder.option(HOST, hostIp).option(PORT, SERVER_PROXY_PORT);
+                delegatePublisher = supplier.get().create(builder.build()).create();
+              } catch (RuntimeException err) {
+                registry.recordR2dbcConnectionFailure(config, metadata, startTimeNanos, err, false);
+                return Mono.error(err);
+              }
+              AtomicReference<DeliveryState> state = new AtomicReference<>(DeliveryState.OPEN);
+              return Mono.from(delegatePublisher)
+                  .doOnError(
+                      err ->
+                          registry.recordR2dbcConnectionFailure(
+                              config, metadata, startTimeNanos, err, false))
+                  .<Connection>handle(
+                      (c, sink) -> {
+                        CloudSqlConnection wrapped =
+                            new CloudSqlConnection(
+                                config,
+                                c,
+                                registry.recordR2dbcConnectionOpen(
+                                    config, metadata, startTimeNanos));
+                        if (state.compareAndSet(DeliveryState.OPEN, DeliveryState.DELIVERED)) {
+                          sink.next(wrapped);
+                        } else {
+                          closeDiscarded(wrapped);
+                        }
+                      })
+                  .doOnCancel(() -> state.set(DeliveryState.CANCELLED));
+            })
+        .doOnDiscard(CloudSqlConnection.class, CloudSqlConnectionFactory::closeDiscarded);
+  }
+
+  private static void closeDiscarded(CloudSqlConnection conn) {
+    try {
+      Mono.from(conn.close()).subscribe(v -> {}, err -> {});
+    } catch (Throwable err) {
+      if (err instanceof VirtualMachineError) {
+        throw (VirtualMachineError) err;
+      }
+      // Best-effort cleanup on reactive discard/cancel.
+    }
   }
 
   @Override
   public ConnectionFactoryMetadata getMetadata() {
     String hostIp =
-        InternalConnectorRegistry.getInstance()
-            .getConnectionMetadata(config)
-            .getPreferredIpAddresses()
-            .get(0);
+        registrySupplier.get().getConnectionMetadata(config).getPreferredIpAddresses().get(0);
     builder.option(HOST, hostIp).option(PORT, SERVER_PROXY_PORT);
     return supplier.get().create(builder.build()).getMetadata();
   }

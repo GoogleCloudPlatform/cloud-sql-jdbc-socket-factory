@@ -490,7 +490,59 @@ public class ConnectorConfigTest {
                 "sqladmin.googleapis.com",
                 Duration.ofHours(2),
                 ConnectorConfig.DEFAULT_RESOURCE_EXHAUSTED_COOLDOWN_PERIOD,
-                ConnectorConfig.DEFAULT_SECURITY_PROVIDER_LIBRARY));
+                ConnectorConfig.DEFAULT_SECURITY_PROVIDER_LIBRARY,
+                null, // enableBuiltInMetrics
+                null, // applicationName
+                null)); // computePlatform
+  }
+
+  @Test
+  public void testBuiltInMetricsOptions() {
+    ConnectorConfig defaults = new ConnectorConfig.Builder().build();
+    assertThat(defaults.getEnableBuiltInMetrics()).isNull();
+    assertThat(defaults.getApplicationName()).isNull();
+    assertThat(defaults.getComputePlatform()).isNull();
+
+    ConnectorConfig configured =
+        new ConnectorConfig.Builder()
+            .withEnableBuiltInMetrics(false)
+            .withApplicationName("my-app")
+            .withComputePlatform(ComputePlatform.GKE)
+            .build();
+    assertThat(configured.getEnableBuiltInMetrics()).isFalse();
+    assertThat(configured.getApplicationName()).isEqualTo("my-app");
+    assertThat(configured.getComputePlatform()).isEqualTo(ComputePlatform.GKE);
+
+    ConnectorConfig same =
+        new ConnectorConfig.Builder()
+            .withEnableBuiltInMetrics(false)
+            .withApplicationName("my-app")
+            .withComputePlatform(ComputePlatform.GKE)
+            .build();
+    assertThat(configured).isEqualTo(same);
+    assertThat(configured.hashCode()).isEqualTo(same.hashCode());
+    assertThat(configured).isNotEqualTo(defaults);
+    assertThat(
+            new ConnectorConfig.Builder()
+                .withEnableBuiltInMetrics(true)
+                .withApplicationName("my-app")
+                .withComputePlatform(ComputePlatform.GKE)
+                .build())
+        .isNotEqualTo(configured);
+    assertThat(
+            new ConnectorConfig.Builder()
+                .withEnableBuiltInMetrics(false)
+                .withApplicationName("other-app")
+                .withComputePlatform(ComputePlatform.GKE)
+                .build())
+        .isNotEqualTo(configured);
+    assertThat(
+            new ConnectorConfig.Builder()
+                .withEnableBuiltInMetrics(false)
+                .withApplicationName("my-app")
+                .withComputePlatform(ComputePlatform.CLOUD_RUN)
+                .build())
+        .isNotEqualTo(configured);
   }
 
   @Test
