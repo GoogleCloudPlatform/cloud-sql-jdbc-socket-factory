@@ -28,11 +28,17 @@ import io.r2dbc.spi.ConnectionFactoryMetadata;
 import io.r2dbc.spi.ConnectionFactoryOptions;
 import io.r2dbc.spi.ConnectionFactoryProvider;
 import io.r2dbc.spi.R2dbcNonTransientResourceException;
+import io.r2dbc.spi.R2dbcPermissionDeniedException;
+import java.net.ConnectException;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLHandshakeException;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.reactivestreams.Publisher;
+import reactor.core.publisher.Hooks;
 import reactor.core.publisher.Mono;
 
 public class CloudSqlConnectionFactoryTest extends CloudSqlCoreTestingBase {
@@ -67,6 +73,7 @@ public class CloudSqlConnectionFactoryTest extends CloudSqlCoreTestingBase {
 
   @After
   public void tearDownRegistry() {
+    Hooks.resetOnErrorDropped();
     registry.shutdown();
     executor.shutdownNow();
   }
@@ -95,19 +102,110 @@ public class CloudSqlConnectionFactoryTest extends CloudSqlCoreTestingBase {
     assertThat(repository.getRefreshCount()).isEqualTo(2);
   }
 
+  @Test
+  public void create_forcesRefreshWhenIoExceptionIsDeepInTheCauseChain() throws Exception {
+    // e.g. Netty wraps the handshake failure in a DecoderException before the driver wraps it.
+    Throwable connectFailure =
+        new R2dbcNonTransientResourceException(
+            "Cannot connect",
+            new RuntimeException("decoder", new ConnectException("Connection refused")));
+    CloudSqlConnectionFactory factory = newFactory(connectFailure);
+
+    assertThrows(Throwable.class, () -> Mono.from(factory.create()).block());
+
+    assertRefreshedInBackground();
+  }
+
+  @Test
+  public void create_doesNotForceRefreshWhenAuthenticationFails() throws Exception {
+    Throwable badPassword =
+        new R2dbcPermissionDeniedException("password authentication failed for user \"me\"");
+    CloudSqlConnectionFactory factory = newFactory(badPassword);
+
+    for (int i = 0; i < 5; i++) {
+      Throwable thrown = assertThrows(Throwable.class, () -> Mono.from(factory.create()).block());
+      assertThat(thrown).isSameInstanceAs(badPassword);
+    }
+
+    assertNotRefreshed();
+  }
+
+  @Test
+  public void create_doesNotForceRefreshOnError() throws Exception {
+    // An Error is never a stale-certificate symptom, even if it carries an IOException cause.
+    Throwable error = new AssertionError("boom", new SSLHandshakeException("PKIX"));
+    CloudSqlConnectionFactory factory = newFactory(error);
+
+    assertThrows(Throwable.class, () -> Mono.from(factory.create()).block());
+
+    assertNotRefreshed();
+  }
+
+  @Test
+  public void create_handlesFailedBackgroundRefresh() throws Exception {
+    List<Throwable> dropped = new CopyOnWriteArrayList<>();
+    Hooks.onErrorDropped(dropped::add);
+    registry.register(
+        "my-connector",
+        new ConnectorConfig.Builder().withRefreshStrategy(RefreshStrategy.LAZY).build());
+    ConnectionConfig namedConfig =
+        new ConnectionConfig.Builder()
+            .withCloudSqlInstance("myProject:myRegion:myInstance")
+            .withNamedConnector("my-connector")
+            .build();
+    Throwable handshakeFailure =
+        new R2dbcNonTransientResourceException(
+            "Cannot connect", new SSLHandshakeException("PKIX path building failed"));
+    // Close the named connector while the connect is in flight, so forceRefresh() throws.
+    CloudSqlConnectionFactory factory =
+        new CloudSqlConnectionFactory(
+            namedConfig,
+            () ->
+                new FailingConnectionFactoryProvider(
+                    handshakeFailure, () -> registry.close("my-connector")),
+            ConnectionFactoryOptions.builder(),
+            () -> registry);
+
+    Throwable thrown = assertThrows(Throwable.class, () -> Mono.from(factory.create()).block());
+    assertThat(thrown).isSameInstanceAs(handshakeFailure);
+
+    // Wait for the background refresh to run and fail.
+    TimeUnit.MILLISECONDS.sleep(500);
+    assertThat(dropped).isEmpty();
+  }
+
+  private void assertRefreshedInBackground() throws InterruptedException {
+    assertThat(repository.getRefreshCount()).isEqualTo(1);
+    long deadline = System.currentTimeMillis() + 5000;
+    while (repository.getRefreshCount() < 2 && System.currentTimeMillis() < deadline) {
+      registry.getConnectionMetadata(config);
+      Thread.sleep(50);
+    }
+    assertThat(repository.getRefreshCount()).isEqualTo(2);
+  }
+
+  private void assertNotRefreshed() throws InterruptedException {
+    // Give a background refresh, if one was wrongly scheduled, time to invalidate the cache.
+    TimeUnit.MILLISECONDS.sleep(500);
+    registry.getConnectionMetadata(config);
+    assertThat(repository.getRefreshCount()).isEqualTo(1);
+  }
+
   private CloudSqlConnectionFactory newFactory(Throwable connectError) {
     return new CloudSqlConnectionFactory(
         config,
-        () -> new FailingConnectionFactoryProvider(connectError),
+        () -> new FailingConnectionFactoryProvider(connectError, () -> {}),
         ConnectionFactoryOptions.builder(),
         () -> registry);
   }
 
   private static class FailingConnectionFactoryProvider implements ConnectionFactoryProvider {
     private final Throwable error;
+    private final Runnable beforeFailing;
 
-    FailingConnectionFactoryProvider(Throwable error) {
+    FailingConnectionFactoryProvider(Throwable error, Runnable beforeFailing) {
       this.error = error;
+      this.beforeFailing = beforeFailing;
     }
 
     @Override
@@ -115,7 +213,11 @@ public class CloudSqlConnectionFactoryTest extends CloudSqlCoreTestingBase {
       return new ConnectionFactory() {
         @Override
         public Publisher<? extends Connection> create() {
-          return Mono.error(error);
+          return Mono.defer(
+              () -> {
+                beforeFailing.run();
+                return Mono.error(error);
+              });
         }
 
         @Override
