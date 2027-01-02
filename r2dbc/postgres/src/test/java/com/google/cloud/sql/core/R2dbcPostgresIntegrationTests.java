@@ -22,8 +22,10 @@ import static com.google.common.truth.Truth.assertWithMessage;
 import com.google.common.collect.ImmutableList;
 import io.r2dbc.pool.ConnectionPool;
 import io.r2dbc.pool.ConnectionPoolConfiguration;
+import io.r2dbc.postgresql.api.PostgresqlConnection;
 import io.r2dbc.spi.ConnectionFactories;
 import io.r2dbc.spi.ConnectionFactory;
+import io.r2dbc.spi.Wrapped;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -78,6 +80,10 @@ public class R2dbcPostgresIntegrationTests {
   public void pooledConnectionTest() {
     List<Instant> rows =
         Mono.from(this.connectionPool.create())
+            .doOnNext(
+                connection ->
+                    assertThat(((Wrapped<?>) connection).unwrap(PostgresqlConnection.class))
+                        .isNotNull())
             .flatMapMany(connection -> connection.createStatement("SELECT NOW() as TS").execute())
             .flatMap(result -> result.map((r, meta) -> r.get("TS", Instant.class)))
             .collectList()

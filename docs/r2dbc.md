@@ -158,6 +158,23 @@ ConnectionPoolConfiguration configuration = ConnectionPoolConfiguration
 ConnectionPool connectionPool = new ConnectionPool(configuration);
 ```
 
+### Accessing the underlying driver connection
+
+For driver-specific operations such as PostgreSQL `COPY FROM STDIN`, use
+R2DBC's `Wrapped` interface on the connection you obtained from the pool.
+
+```java
+import io.r2dbc.postgresql.api.PostgresqlConnection;
+import io.r2dbc.spi.Wrapped;
+
+PostgresqlConnection postgres =
+    ((Wrapped<?>) connection).unwrap(PostgresqlConnection.class);
+```
+
+The typed `unwrap` returns `null` if the requested type is unavailable.
+Use the driver connection only while you hold the pooled connection. Close
+the pooled connection to return it to the pool.
+
 ### IAM Authentication
 
 **Note:** This feature is currently only supported for MySQL, MariaDB and Postgres
